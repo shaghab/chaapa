@@ -1,0 +1,45 @@
+{
+  "name": "chaapa",
+  "version": "0.1.0",
+  "description": "Chaapa - a lightweight Word-style editor for .docx files (Windows desktop, Tauri + Rust)",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc && vite build",
+    "typecheck": "tsc",
+    "tauri": "tauri",
+    "app:dev": "tauri dev",
+    "app:build": "tauri build",
+    "test": "cargo test -p chaapa-core"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/shaghab/chaapa.git"
+  },
+  "bugs": {
+    "url": "https://github.com/shaghab/chaapa/issues"
+  },
+  "homepage": "https://github.com/shaghab/chaapa#readme",
+  "dependencies": {
+    "@tauri-apps/api": "^2.13.0",
+    "@tiptap/core": "^3.35.2",
+    "@tiptap/extension-highlight": "^3.35.2",
+    "@tiptap/extension-image": "^3.35.2",
+    "@tiptap/extension-subscript": "^3.35.2",
+    "@tiptap/extension-superscript": "^3.35.2",
+    "@tiptap/extension-table": "^3.35.2",
+    "@tiptap/extension-text-align": "^3.35.2",
+    "@tiptap/extension-text-style": "^3.35.2",
+    "@tiptap/pm": "^3.35.2",
+    "@tiptap/starter-kit": "^3.35.2",
+    "jszip": "^3.10.2",
+    "lucide": "^1.93.0"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.13.1",
+    "@types/node": "^26.6.12",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.4"
+  },
+  "private": true,
+  "type": "module"
+}

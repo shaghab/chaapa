@@ -1,0 +1,326 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Document1 - Chaapa</title>
+    <style id="page-style"></style>
+  </head>
+  <body>
+    <div id="app">
+      <!-- Title bar: quick access toolbar + document name -->
+      <header class="titlebar">
+        <div class="qat">
+          <button data-cmd="save" title="Save (Ctrl+S)"><i data-lucide="save"></i></button>
+          <button data-cmd="undo" title="Undo (Ctrl+Z)"><i data-lucide="undo-2"></i></button>
+          <button data-cmd="redo" title="Redo (Ctrl+Y)"><i data-lucide="redo-2"></i></button>
+        </div>
+        <div class="doc-title"><span id="doc-name">Document1</span><span id="save-state"></span></div>
+        <div class="qat-right"></div>
+      </header>
+
+      <!-- Ribbon tabs -->
+      <nav class="tabs" role="tablist">
+        <button class="tab file" data-tab="file">File</button>
+        <button class="tab active" data-tab="home">Home</button>
+        <button class="tab" data-tab="insert">Insert</button>
+        <button class="tab" data-tab="layout">Layout</button>
+        <button class="tab" data-tab="view">View</button>
+        <button class="tab contextual" data-tab="table" hidden>Table</button>
+      </nav>
+
+      <section class="ribbon">
+        <!-- FILE -->
+        <div class="panel" data-panel="file">
+          <div class="group">
+            <div class="group-body">
+              <button class="big" data-cmd="new" title="New blank document (Ctrl+N)"><i data-lucide="file-plus"></i><span>New</span></button>
+              <button class="big" data-cmd="open" title="Open a .docx file (Ctrl+O)"><i data-lucide="folder-open"></i><span>Open</span></button>
+              <button class="big" data-cmd="save" title="Save (Ctrl+S)"><i data-lucide="save"></i><span>Save</span></button>
+              <button class="big" data-cmd="saveAs" title="Save As (F12)"><i data-lucide="save-all"></i><span>Save As</span></button>
+              <button class="big" data-cmd="print" title="Print or save as PDF (Ctrl+P)"><i data-lucide="printer"></i><span>Print / PDF</span></button>
+            </div>
+            <div class="group-label">File</div>
+          </div>
+        </div>
+
+        <!-- HOME -->
+        <div class="panel active" data-panel="home">
+          <div class="group">
+            <div class="group-body">
+              <button class="big" data-cmd="paste" title="Paste (Ctrl+V)"><i data-lucide="clipboard-paste"></i><span>Paste</span></button>
+              <div class="stack">
+                <button data-cmd="cut" title="Cut (Ctrl+X)"><i data-lucide="scissors"></i><span>Cut</span></button>
+                <button data-cmd="copy" title="Copy (Ctrl+C)"><i data-lucide="copy"></i><span>Copy</span></button>
+              </div>
+            </div>
+            <div class="group-label">Clipboard</div>
+          </div>
+
+          <div class="group">
+            <div class="group-body column">
+              <div class="row">
+                <select id="font-family" title="Font"></select>
+                <input id="font-size" list="font-sizes" title="Font Size" autocomplete="off" />
+                <datalist id="font-sizes"></datalist>
+                <button data-cmd="growFont" title="Increase Font Size (Ctrl+])"><i data-lucide="a-arrow-up"></i></button>
+                <button data-cmd="shrinkFont" title="Decrease Font Size (Ctrl+[)"><i data-lucide="a-arrow-down"></i></button>
+                <button data-cmd="clearFormat" title="Clear All Formatting (Ctrl+Space)"><i data-lucide="remove-formatting"></i></button>
+              </div>
+              <div class="row">
+                <button data-cmd="bold" data-active="bold" title="Bold (Ctrl+B)"><i data-lucide="bold"></i></button>
+                <button data-cmd="italic" data-active="italic" title="Italic (Ctrl+I)"><i data-lucide="italic"></i></button>
+                <button data-cmd="underline" data-active="underline" title="Underline (Ctrl+U)"><i data-lucide="underline"></i></button>
+                <button data-cmd="strike" data-active="strike" title="Strikethrough"><i data-lucide="strikethrough"></i></button>
+                <button data-cmd="subscript" data-active="subscript" title="Subscript (Ctrl+=)"><i data-lucide="subscript"></i></button>
+                <button data-cmd="superscript" data-active="superscript" title="Superscript (Ctrl+Shift++)"><i data-lucide="superscript"></i></button>
+                <span class="sep"></span>
+                <div class="split" id="highlight-split">
+                  <button data-cmd="highlight" title="Text Highlight Color"><i data-lucide="highlighter"></i><span class="swatch" id="highlight-swatch"></span></button>
+                  <button class="arrow" data-menu="highlight-menu" title="Highlight colors"><i data-lucide="chevron-down"></i></button>
+                </div>
+                <div class="split" id="color-split">
+                  <button data-cmd="fontColor" title="Font Color"><i data-lucide="baseline"></i><span class="swatch" id="color-swatch"></span></button>
+                  <button class="arrow" data-menu="color-menu" title="Font colors"><i data-lucide="chevron-down"></i></button>
+                </div>
+              </div>
+            </div>
+            <div class="group-label">Font</div>
+          </div>
+
+          <div class="group">
+            <div class="group-body column">
+              <div class="row">
+                <button data-cmd="bulletList" data-active="bulletList" title="Bullets (Ctrl+Shift+8)"><i data-lucide="list"></i></button>
+                <button data-cmd="orderedList" data-active="orderedList" title="Numbering (Ctrl+Shift+7)"><i data-lucide="list-ordered"></i></button>
+                <span class="sep"></span>
+                <button data-cmd="outdent" title="Decrease Indent (Shift+Tab)"><i data-lucide="list-indent-decrease"></i></button>
+                <button data-cmd="indent" title="Increase Indent (Tab)"><i data-lucide="list-indent-increase"></i></button>
+              </div>
+              <div class="row">
+                <button data-cmd="alignLeft" data-align="left" title="Align Left (Ctrl+L)"><i data-lucide="text-align-start"></i></button>
+                <button data-cmd="alignCenter" data-align="center" title="Center (Ctrl+E)"><i data-lucide="text-align-center"></i></button>
+                <button data-cmd="alignRight" data-align="right" title="Align Right (Ctrl+R)"><i data-lucide="text-align-end"></i></button>
+                <button data-cmd="alignJustify" data-align="justify" title="Justify (Ctrl+J)"><i data-lucide="text-align-justify"></i></button>
+                <span class="sep"></span>
+                <button class="arrow-btn" data-menu="spacing-menu" title="Line and Paragraph Spacing"><i data-lucide="move-vertical"></i><i data-lucide="chevron-down" class="mini"></i></button>
+              </div>
+            </div>
+            <div class="group-label">Paragraph</div>
+          </div>
+
+          <div class="group">
+            <div class="group-body styles" id="styles-gallery">
+              <button data-style="p" title="Normal (Ctrl+Shift+N)"><span class="st-normal">AaBbCcDd</span><small>Normal</small></button>
+              <button data-style="h1" title="Heading 1 (Ctrl+Alt+1)"><span class="st-h1">AaBbC</span><small>Heading 1</small></button>
+              <button data-style="h2" title="Heading 2 (Ctrl+Alt+2)"><span class="st-h2">AaBbCc</span><small>Heading 2</small></button>
+              <button data-style="h3" title="Heading 3 (Ctrl+Alt+3)"><span class="st-h3">AaBbCcD</span><small>Heading 3</small></button>
+              <button data-style="h4" title="Heading 4 (Ctrl+Alt+4)"><span class="st-h4">AaBbCcD</span><small>Heading 4</small></button>
+            </div>
+            <div class="group-label">Styles</div>
+          </div>
+
+          <div class="group">
+            <div class="group-body stack">
+              <button data-cmd="find" title="Find (Ctrl+F)"><i data-lucide="search"></i><span>Find</span></button>
+              <button data-cmd="replace" title="Replace (Ctrl+H)"><i data-lucide="replace"></i><span>Replace</span></button>
+              <button data-cmd="selectAll" title="Select All (Ctrl+A)"><i data-lucide="text-cursor"></i><span>Select All</span></button>
+            </div>
+            <div class="group-label">Editing</div>
+          </div>
+        </div>
+
+        <!-- INSERT -->
+        <div class="panel" data-panel="insert">
+          <div class="group">
+            <div class="group-body">
+              <button class="big" data-cmd="pageBreak" title="Page Break (Ctrl+Enter)"><i data-lucide="file-down"></i><span>Page Break</span></button>
+            </div>
+            <div class="group-label">Pages</div>
+          </div>
+          <div class="group">
+            <div class="group-body">
+              <button class="big" data-menu="table-menu" title="Insert Table"><i data-lucide="table"></i><span>Table ▾</span></button>
+            </div>
+            <div class="group-label">Tables</div>
+          </div>
+          <div class="group">
+            <div class="group-body">
+              <button class="big" data-cmd="image" title="Insert Picture from this device"><i data-lucide="image"></i><span>Pictures</span></button>
+            </div>
+            <div class="group-label">Illustrations</div>
+          </div>
+          <div class="group">
+            <div class="group-body">
+              <button class="big" data-cmd="link" title="Link (Ctrl+K)"><i data-lucide="link"></i><span>Link</span></button>
+            </div>
+            <div class="group-label">Links</div>
+          </div>
+          <div class="group">
+            <div class="group-body">
+              <button class="big" data-cmd="hr" title="Horizontal Line"><i data-lucide="minus"></i><span>Line</span></button>
+              <button class="big" data-cmd="date" title="Insert today's date"><i data-lucide="calendar"></i><span>Date</span></button>
+            </div>
+            <div class="group-label">Text</div>
+          </div>
+        </div>
+
+        <!-- LAYOUT -->
+        <div class="panel" data-panel="layout">
+          <div class="group">
+            <div class="group-body">
+              <button class="big" data-menu="margins-menu" title="Margins"><i data-lucide="square-dashed"></i><span>Margins ▾</span></button>
+              <button class="big" data-menu="orientation-menu" title="Orientation"><i data-lucide="rectangle-vertical"></i><span>Orientation ▾</span></button>
+              <button class="big" data-menu="size-menu" title="Size"><i data-lucide="file"></i><span>Size ▾</span></button>
+            </div>
+            <div class="group-label">Page Setup</div>
+          </div>
+          <div class="group">
+            <div class="group-body">
+              <button class="big" data-menu="spacing-menu" title="Line and Paragraph Spacing"><i data-lucide="move-vertical"></i><span>Spacing ▾</span></button>
+            </div>
+            <div class="group-label">Paragraph</div>
+          </div>
+        </div>
+
+        <!-- VIEW -->
+        <div class="panel" data-panel="view">
+          <div class="group">
+            <div class="group-body">
+              <button class="big" data-cmd="zoomIn" title="Zoom In (Ctrl+Plus)"><i data-lucide="zoom-in"></i><span>Zoom In</span></button>
+              <button class="big" data-cmd="zoomOut" title="Zoom Out (Ctrl+Minus)"><i data-lucide="zoom-out"></i><span>Zoom Out</span></button>
+              <button class="big" data-cmd="zoom100" title="100% (Ctrl+0)"><i data-lucide="search"></i><span>100%</span></button>
+              <button class="big" data-cmd="pageWidth" title="Page Width"><i data-lucide="rectangle-horizontal"></i><span>Page Width</span></button>
+            </div>
+            <div class="group-label">Zoom</div>
+          </div>
+        </div>
+
+        <!-- TABLE (contextual) -->
+        <div class="panel" data-panel="table">
+          <div class="group">
+            <div class="group-body stack">
+              <button data-cmd="rowAbove"><i data-lucide="arrow-up-to-line"></i><span>Insert Above</span></button>
+              <button data-cmd="rowBelow"><i data-lucide="arrow-down-to-line"></i><span>Insert Below</span></button>
+            </div>
+            <div class="group-body stack">
+              <button data-cmd="colLeft"><i data-lucide="arrow-left-to-line"></i><span>Insert Left</span></button>
+              <button data-cmd="colRight"><i data-lucide="arrow-right-to-line"></i><span>Insert Right</span></button>
+            </div>
+            <div class="group-label">Rows &amp; Columns</div>
+          </div>
+          <div class="group">
+            <div class="group-body stack">
+              <button data-cmd="deleteRow"><i data-lucide="rows-3"></i><span>Delete Row</span></button>
+              <button data-cmd="deleteCol"><i data-lucide="columns-3"></i><span>Delete Column</span></button>
+              <button data-cmd="deleteTable"><i data-lucide="trash"></i><span>Delete Table</span></button>
+            </div>
+            <div class="group-label">Delete</div>
+          </div>
+          <div class="group">
+            <div class="group-body stack">
+              <button data-cmd="mergeCells"><i data-lucide="table-cells-merge"></i><span>Merge Cells</span></button>
+              <button data-cmd="splitCell"><i data-lucide="table-cells-split"></i><span>Split Cell</span></button>
+              <button data-cmd="headerRow"><i data-lucide="panel-top"></i><span>Header Row</span></button>
+            </div>
+            <div class="group-label">Merge</div>
+          </div>
+          <div class="group">
+            <div class="group-body">
+              <button class="big" data-menu="shading-menu" title="Cell Shading"><i data-lucide="paint-bucket"></i><span>Shading ▾</span></button>
+            </div>
+            <div class="group-label">Cell</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Document -->
+      <main id="workspace">
+        <div id="zoom-box">
+          <div id="paper"><div id="editor"></div></div>
+        </div>
+      </main>
+
+      <footer class="statusbar">
+        <span id="st-page">Page 1 of 1</span>
+        <span id="st-words">0 words</span>
+        <span class="grow"></span>
+        <button data-cmd="zoomOut" title="Zoom Out">−</button>
+        <input type="range" id="zoom-range" min="25" max="300" step="5" value="100" title="Zoom" />
+        <button data-cmd="zoomIn" title="Zoom In">+</button>
+        <button id="zoom-label" data-cmd="zoom100" title="Reset zoom">100%</button>
+      </footer>
+
+      <!-- Find & Replace -->
+      <div id="findbar" hidden>
+        <div class="row">
+          <input id="find-input" placeholder="Search document" />
+          <span id="find-count"></span>
+          <button data-find="prev" title="Previous (Shift+Enter)"><i data-lucide="chevron-up"></i></button>
+          <button data-find="next" title="Next (Enter)"><i data-lucide="chevron-down"></i></button>
+          <button data-find="case" title="Match case" class="toggle"><i data-lucide="case-sensitive"></i></button>
+          <button data-find="close" title="Close (Esc)"><i data-lucide="x"></i></button>
+        </div>
+        <div class="row" id="replace-row">
+          <input id="replace-input" placeholder="Replace with" />
+          <button data-find="replace" class="text">Replace</button>
+          <button data-find="replaceAll" class="text">Replace All</button>
+        </div>
+      </div>
+
+      <!-- Menus -->
+      <div class="menu" id="color-menu"></div>
+      <div class="menu" id="highlight-menu"></div>
+      <div class="menu" id="shading-menu"></div>
+      <div class="menu" id="table-menu"><div class="grid-label" id="grid-label">Insert Table</div><div class="table-grid" id="table-grid"></div></div>
+      <div class="menu list" id="spacing-menu">
+        <div class="menu-title">Line spacing</div>
+        <button data-line="1">1.0</button>
+        <button data-line="1.08">1.08</button>
+        <button data-line="1.15">1.15</button>
+        <button data-line="1.5">1.5</button>
+        <button data-line="2">2.0</button>
+        <button data-line="2.5">2.5</button>
+        <button data-line="3">3.0</button>
+        <hr />
+        <button data-para-space="before">Add Space Before Paragraph</button>
+        <button data-para-space="after">Remove Space After Paragraph</button>
+      </div>
+      <div class="menu list" id="margins-menu">
+        <button data-margins="1,1,1,1"><b>Normal</b><small>Top 1" · Bottom 1" · Left 1" · Right 1"</small></button>
+        <button data-margins="0.5,0.5,0.5,0.5"><b>Narrow</b><small>Top 0.5" · Bottom 0.5" · Left 0.5" · Right 0.5"</small></button>
+        <button data-margins="1,0.75,1,0.75"><b>Moderate</b><small>Top 1" · Bottom 1" · Left 0.75" · Right 0.75"</small></button>
+        <button data-margins="1,2,1,2"><b>Wide</b><small>Top 1" · Bottom 1" · Left 2" · Right 2"</small></button>
+      </div>
+      <div class="menu list" id="orientation-menu">
+        <button data-orient="portrait"><i data-lucide="rectangle-vertical"></i> Portrait</button>
+        <button data-orient="landscape"><i data-lucide="rectangle-horizontal"></i> Landscape</button>
+      </div>
+      <div class="menu list" id="size-menu">
+        <button data-size="8.5,11"><b>Letter</b><small>8.5" × 11"</small></button>
+        <button data-size="8.27,11.69"><b>A4</b><small>8.27" × 11.69"</small></button>
+        <button data-size="8.5,14"><b>Legal</b><small>8.5" × 14"</small></button>
+        <button data-size="5.83,8.27"><b>A5</b><small>5.83" × 8.27"</small></button>
+        <button data-size="7.25,10.5"><b>Executive</b><small>7.25" × 10.5"</small></button>
+      </div>
+
+      <!-- Link dialog -->
+      <div id="modal-backdrop" hidden>
+        <form id="link-dialog" class="dialog">
+          <h3>Insert Hyperlink</h3>
+          <label>Text to display<input id="link-text" /></label>
+          <label>Address<input id="link-url" placeholder="https://" /></label>
+          <div class="dialog-buttons">
+            <button type="button" id="link-remove">Remove Link</button>
+            <span class="grow"></span>
+            <button type="submit" class="primary">OK</button>
+            <button type="button" id="link-cancel">Cancel</button>
+          </div>
+        </form>
+      </div>
+
+      <div id="drop-overlay" hidden>Drop a .docx file to open it</div>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
