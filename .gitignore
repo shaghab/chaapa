@@ -4,3 +4,4 @@ target/
 src-tauri/gen/
 *.chaapa-tmp
 .DS_Store
+windows-build/
