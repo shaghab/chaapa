@@ -1,0 +1,12 @@
+[package]
+name = "chaapa-core"
+version = "0.1.0"
+edition = "2021"
+description = "DOCX <-> document model conversion for the Chaapa word processor"
+
+[dependencies]
+roxmltree = "0.20"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+serde_json = "1"
+base64 = "0.22"
+imagesize = "0.13"
