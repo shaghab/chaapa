@@ -30,6 +30,8 @@ const app = {
   path: null as string | null,
   name: 'Document1',
   dirty: false,
+  /** Bumped on every edit; lets a save tell whether newer edits arrived meanwhile. */
+  revision: 0,
   page: { ...DEFAULT_PAGE },
   zoom: 100,
   pages: 1,
@@ -149,6 +151,7 @@ function loadDocument(doc: any) {
 // ================================================================ document lifecycle
 
 function markDirty() {
+  app.revision++
   if (!app.dirty) {
     app.dirty = true
     updateTitle()
@@ -205,12 +208,17 @@ async function openDocument(path?: string) {
 async function saveDocument(saveAs: boolean): Promise<boolean> {
   try {
     showBusy(true)
-    const doc = await normalizeImages(editor.getJSON())
-    const saved = await api.save(saveAs ? null : app.path, app.name, { doc, page: app.page })
+    // Snapshot first: the user can keep typing while images convert and the file is written.
+    const revision = app.revision
+    const json = editor.getJSON()
+    const page = { ...app.page }
+    const doc = await normalizeImages(json)
+    const saved = await api.save(saveAs ? null : app.path, app.name, { doc, page })
     if (!saved) return false
     app.path = saved.path ?? app.path
     app.name = saved.name
-    app.dirty = false
+    // Only mark clean if nothing changed since the snapshot.
+    if (app.revision === revision) app.dirty = false
     updateTitle()
     return true
   } catch (e) {
