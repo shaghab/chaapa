@@ -83,3 +83,81 @@ fn writes_minimal_and_awkward_documents() {
 fn rejects_non_docx() {
     assert!(chaapa_core::docx_to_json(b"hello").is_err());
 }
+
+fn has_mark(v: &Value, ty: &str) -> bool {
+    v["marks"].as_array().is_some_and(|ms| ms.iter().any(|m| m["type"] == ty))
+        || v["content"].as_array().is_some_and(|c| c.iter().any(|c| has_mark(c, ty)))
+}
+
+#[test]
+fn imports_and_keeps_notes_comments_changes_headers_and_drawings() {
+    let bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/features.docx")).unwrap();
+    let r = chaapa_core::docx_to_json(&bytes).unwrap();
+    let doc = &r["doc"];
+    let a = &doc["attrs"];
+    assert_eq!(a["titlePage"], true);
+    assert_eq!(find(&a["headers"]["default"], "field")[0]["attrs"]["kind"], "page");
+    assert_eq!(find(&a["footers"]["default"], "field").len(), 2);
+    let mut first = Vec::new();
+    texts(&a["headers"]["first"], &mut first);
+    assert_eq!(first.concat(), "First page header");
+    assert_eq!(a["comments"]["0"]["author"], "Carol");
+    assert_eq!(a["comments"]["0"]["text"], "Please double-check this.");
+
+    let notes = find(doc, "footnote");
+    assert_eq!(notes.len(), 2);
+    assert_eq!(notes[0]["attrs"]["kind"], "footnote");
+    assert_eq!(notes[1]["attrs"]["kind"], "endnote");
+    let mut t = Vec::new();
+    texts(&json!({"content": notes[0]["attrs"]["content"]}), &mut t);
+    assert_eq!(t.concat(), "The footnote text.");
+    for m in ["comment", "insertion", "deletion"] {
+        assert!(has_mark(doc, m), "missing {m} mark");
+    }
+    let mut all = Vec::new();
+    texts(doc, &mut all);
+    let all = all.concat();
+    assert!(all.contains("deleted words") && all.contains("inserted words"));
+    assert_eq!(find(doc, "textBox").len(), 1);
+    let images = find(doc, "image");
+    assert!(images.iter().any(|i| i["attrs"]["wrap"] == "square" && i["attrs"]["align"] == "right"));
+    let emf = images.iter().find(|i| i["attrs"]["originalType"] == "emf").expect("emf image");
+    assert!(emf["attrs"]["src"].as_str().unwrap().starts_with("data:image/svg+xml"));
+
+    // Save and reopen: nothing is lost, and a second save changes nothing.
+    let out = chaapa_core::json_to_docx(&r).unwrap();
+    let r2 = chaapa_core::docx_to_json(&out).unwrap();
+    assert_eq!(r2["doc"], r["doc"]);
+    let out2 = chaapa_core::json_to_docx(&r2).unwrap();
+    assert_eq!(chaapa_core::docx_to_json(&out2).unwrap()["doc"], r["doc"]);
+}
+
+#[test]
+fn writes_new_comments_and_changes_spanning_paragraphs() {
+    let doc = json!({"doc": {"type": "doc", "attrs": {
+        "comments": {"c1": {"author": "Me", "text": "two\nlines"}, "unused": {"author": "X", "text": "gone"}},
+        "headers": {"even": {"type": "doc", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "Even"}]}]}},
+        "evenOdd": true},
+      "content": [
+        {"type": "paragraph", "content": [{"type": "text", "text": "start", "marks": [{"type": "comment", "attrs": {"id": "c1"}}]}]},
+        {"type": "paragraph", "content": [
+            {"type": "text", "text": "end", "marks": [{"type": "comment", "attrs": {"id": "c1"}}, {"type": "insertion", "attrs": {"author": "Me"}}]},
+            {"type": "footnote", "attrs": {"kind": "footnote", "content": []}}]}]},
+      "page": {}});
+    let out = chaapa_core::json_to_docx(&doc).unwrap();
+    let r = chaapa_core::docx_to_json(&out).unwrap();
+    let a = &r["doc"]["attrs"];
+    assert_eq!(a["evenOdd"], true);
+    let comments = a["comments"].as_object().unwrap();
+    assert_eq!(comments.len(), 1);
+    let (id, c) = comments.iter().next().unwrap();
+    assert_eq!(c["text"], "two\nlines");
+    let marked: Vec<&Value> = find(&r["doc"], "text").into_iter().filter(|t| has_mark(t, "comment")).collect();
+    assert_eq!(marked.len(), 2);
+    assert!(marked.iter().all(|t| t["marks"].as_array().unwrap().iter().any(|m| m["attrs"]["id"] == *id)));
+    assert!(has_mark(&r["doc"], "insertion"));
+    assert_eq!(find(&r["doc"], "footnote").len(), 1);
+    let mut even = Vec::new();
+    texts(&a["headers"]["even"], &mut even);
+    assert_eq!(even.concat(), "Even");
+}

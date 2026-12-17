@@ -2,13 +2,20 @@
 
 use base64::Engine;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::{Cursor, Write};
 use zip::write::SimpleFileOptions;
 
 use crate::PageSetup;
 
-const NS: &str = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture""#;
+const NS: &str = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" mc:Ignorable="w14""#;
+const REL_HEADER: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/header";
+const REL_FOOTER: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer";
+const REL_FOOTNOTES: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes";
+const REL_ENDNOTES: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/endnotes";
+const REL_COMMENTS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments";
+const CT_MAIN: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.";
 const REL_HYPERLINK: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink";
 const REL_IMAGE: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image";
 
@@ -68,6 +75,17 @@ struct Writer {
     nums: Vec<(u32, u32, i64)>,
     drawing_id: u32,
     text_width: f64,
+    /// Bodies of footnotes and endnotes (ids start at 1) and their parts' rels.
+    footnotes: Vec<String>,
+    endnotes: Vec<String>,
+    note_rels: Vec<Rel>,
+    /// Run put at the start of the next paragraph (a note's own number).
+    para_prefix: Option<String>,
+    /// Comment id -> (number, first node, last node) by node address.
+    comment_ids: HashMap<String, (u32, usize, usize)>,
+    change_id: u32,
+    /// Extra parts: (file name, content-type suffix, xml, rels).
+    parts: Vec<(String, &'static str, String, Vec<Rel>)>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -84,7 +102,48 @@ pub fn write_docx(doc: &Value, page: &PageSetup) -> Result<Vec<u8>, String> {
         nums: Vec::new(),
         drawing_id: 0,
         text_width: ((page.width - page.margin_left - page.margin_right) * 1440.0).max(1440.0),
+        footnotes: Vec::new(),
+        endnotes: Vec::new(),
+        note_rels: Vec::new(),
+        para_prefix: None,
+        comment_ids: HashMap::new(),
+        change_id: 0,
+        parts: Vec::new(),
     };
+    let attrs = &doc["attrs"];
+    // Comments: number them and find where each one's range starts and ends.
+    if let Some(cs) = attrs["comments"].as_object() {
+        let mut spans: HashMap<String, (usize, usize)> = HashMap::new();
+        find_comment_spans(doc, &mut spans);
+        let mut n = 0;
+        for id in cs.keys() {
+            if let Some(&(first, last)) = spans.get(id) {
+                w.comment_ids.insert(id.clone(), (n, first, last));
+                n += 1;
+            }
+        }
+    }
+
+    // Headers and footers go first so their parts get low numbers.
+    let mut refs = String::new();
+    for (key, tag, rel, ct) in [("headers", "header", REL_HEADER, "header+xml"), ("footers", "footer", REL_FOOTER, "footer+xml")] {
+        for kind in ["default", "first", "even"] {
+            let Some(part) = attrs[key].get(kind).filter(|p| p.is_object()) else { continue };
+            let (xml, rels) = w.capture(Vec::new(), |w| {
+                w.blocks(arr(part), ParaCtx::default(), 0);
+                if !w.body.ends_with("</w:p>") {
+                    w.body.push_str("<w:p/>");
+                }
+            });
+            let root = if tag == "header" { "hdr" } else { "ftr" };
+            let file = format!("{tag}{}.xml", w.parts.len() + 1);
+            let xml = format!(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:{root} {NS}>{xml}</w:{root}>"#);
+            let rid = w.rel(rel, file.clone(), false);
+            let _ = write!(refs, r#"<w:{tag}Reference w:type="{kind}" r:id="{rid}"/>"#);
+            w.parts.push((file, ct, xml, rels));
+        }
+    }
+
     let blocks = arr(doc);
     w.blocks(blocks, ParaCtx::default(), 0);
     // A document must end in a paragraph (and so must a table's neighbour).
@@ -95,19 +154,93 @@ pub fn write_docx(doc: &Value, page: &PageSetup) -> Result<Vec<u8>, String> {
     let tw = |inch: f64| (inch * 1440.0).round() as i64;
     let _ = write!(
         w.body,
-        r#"<w:sectPr><w:pgSz w:w="{}" w:h="{}"{}/><w:pgMar w:top="{}" w:right="{}" w:bottom="{}" w:left="{}" w:header="720" w:footer="720" w:gutter="0"/><w:cols w:space="720"/></w:sectPr>"#,
+        r#"<w:sectPr>{refs}<w:pgSz w:w="{}" w:h="{}"{}/><w:pgMar w:top="{}" w:right="{}" w:bottom="{}" w:left="{}" w:header="720" w:footer="720" w:gutter="0"/><w:cols w:space="720"/>{}</w:sectPr>"#,
         tw(page.width),
         tw(page.height),
         if landscape { r#" w:orient="landscape""# } else { "" },
         tw(page.margin_top),
         tw(page.margin_right),
         tw(page.margin_bottom),
-        tw(page.margin_left)
+        tw(page.margin_left),
+        if attrs["titlePage"].as_bool() == Some(true) { "<w:titlePg/>" } else { "" }
     );
-    w.package()
+
+    // Notes and comments parts.
+    let has_notes = !w.footnotes.is_empty() || !w.endnotes.is_empty();
+    if has_notes {
+        let rels = std::mem::take(&mut w.note_rels);
+        for (tag, list, rel) in [("footnote", std::mem::take(&mut w.footnotes), REL_FOOTNOTES), ("endnote", std::mem::take(&mut w.endnotes), REL_ENDNOTES)] {
+            let mut x = format!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:{tag}s {NS}><w:{tag} w:type="separator" w:id="-1"><w:p><w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:separator/></w:r></w:p></w:{tag}><w:{tag} w:type="continuationSeparator" w:id="0"><w:p><w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:continuationSeparator/></w:r></w:p></w:{tag}>"#
+            );
+            for (i, body) in list.iter().enumerate() {
+                let _ = write!(x, r#"<w:{tag} w:id="{}">{body}</w:{tag}>"#, i + 1);
+            }
+            let _ = write!(x, "</w:{tag}s>");
+            let file = format!("{tag}s.xml");
+            w.rel(rel, file.clone(), false);
+            // Both parts may point at the same images: give each the full list.
+            let rels = rels.iter().map(|r| Rel { id: r.id.clone(), kind: r.kind, target: r.target.clone(), external: r.external }).collect();
+            w.parts.push((file, if tag == "footnote" { "footnotes+xml" } else { "endnotes+xml" }, x, rels));
+        }
+    }
+    if let Some(cs) = attrs["comments"].as_object() {
+        let mut list: Vec<(u32, &Value)> = cs.iter().filter_map(|(id, c)| w.comment_ids.get(id).map(|&(n, _, _)| (n, c))).collect();
+        if !list.is_empty() {
+            list.sort_by_key(|(n, _)| *n);
+            let mut x = format!(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:comments {NS}>"#);
+            for (n, c) in list {
+                let _ = write!(x, r#"<w:comment w:id="{n}" w:author="{}""#, esc(c["author"].as_str().unwrap_or("Author")));
+                if let Some(d) = c["date"].as_str() {
+                    let _ = write!(x, r#" w:date="{}""#, esc(d));
+                }
+                if let Some(i) = c["initials"].as_str() {
+                    let _ = write!(x, r#" w:initials="{}""#, esc(i));
+                }
+                x.push('>');
+                for (k, line) in c["text"].as_str().unwrap_or("").split('\n').enumerate() {
+                    x.push_str("<w:p>");
+                    if k == 0 {
+                        x.push_str(r#"<w:r><w:rPr><w:rStyle w:val="CommentReference"/></w:rPr><w:annotationRef/></w:r>"#);
+                    }
+                    let _ = write!(x, r#"<w:r><w:t xml:space="preserve">{}</w:t></w:r></w:p>"#, esc(line));
+                }
+                x.push_str("</w:comment>");
+            }
+            x.push_str("</w:comments>");
+            w.rel(REL_COMMENTS, "comments.xml".into(), false);
+            w.parts.push(("comments.xml".into(), "comments+xml", x, Vec::new()));
+        }
+    }
+    let even_odd = attrs["evenOdd"].as_bool() == Some(true);
+    w.package(even_odd, has_notes)
+}
+
+/// Records, for each comment id, the addresses of the first and last nodes it marks.
+fn find_comment_spans(v: &Value, out: &mut HashMap<String, (usize, usize)>) {
+    if let Some(ms) = v["marks"].as_array() {
+        let addr = v as *const Value as usize;
+        for m in ms.iter().filter(|m| m["type"] == "comment") {
+            if let Some(id) = m["attrs"]["id"].as_str() {
+                out.entry(id.to_string()).and_modify(|e| e.1 = addr).or_insert((addr, addr));
+            }
+        }
+    }
+    for c in arr(v) {
+        find_comment_spans(c, out);
+    }
 }
 
 impl Writer {
+    /// Runs `f` with an empty body and the given rels; returns what it wrote.
+    fn capture(&mut self, rels: Vec<Rel>, f: impl FnOnce(&mut Self)) -> (String, Vec<Rel>) {
+        let body = std::mem::take(&mut self.body);
+        let saved = std::mem::replace(&mut self.rels, rels);
+        f(self);
+        let rels = std::mem::replace(&mut self.rels, saved);
+        (std::mem::replace(&mut self.body, body), rels)
+    }
+
     fn rel(&mut self, kind: &'static str, target: String, external: bool) -> String {
         if let Some(r) = self.rels.iter().find(|r| r.kind == kind && r.target == target) {
             return r.id.clone();
@@ -141,13 +274,18 @@ impl Writer {
                 let text = arr(b).iter().filter_map(|t| t["text"].as_str()).collect::<String>();
                 for line in text.split('\n') {
                     self.body.push_str(r#"<w:p><w:pPr><w:spacing w:after="0"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Consolas" w:hAnsi="Consolas"/></w:rPr>"#);
-                    self.text_runs(line);
+                    self.text_runs(line, false);
                     self.body.push_str("</w:r></w:p>");
                 }
             }
             "image" => {
                 self.body.push_str("<w:p>");
                 self.image(b);
+                self.body.push_str("</w:p>");
+            }
+            "textBox" => {
+                self.body.push_str("<w:p>");
+                self.text_box(b);
                 self.body.push_str("</w:p>");
             }
             _ => {
@@ -228,6 +366,9 @@ impl Writer {
         if !ppr.is_empty() {
             let _ = write!(self.body, "<w:pPr>{ppr}</w:pPr>");
         }
+        if let Some(prefix) = self.para_prefix.take() {
+            self.body.push_str(&prefix);
+        }
         self.inlines(arr(p));
         self.body.push_str("</w:p>");
     }
@@ -258,28 +399,133 @@ impl Writer {
     }
 
     fn inline(&mut self, n: &Value, link: bool) {
+        let marks = n["marks"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        let addr = n as *const Value as usize;
+        let mut comments: Vec<(u32, bool, bool)> = marks
+            .iter()
+            .filter(|m| m["type"] == "comment")
+            .filter_map(|m| self.comment_ids.get(m["attrs"]["id"].as_str()?))
+            .map(|&(num, first, last)| (num, first == addr, last == addr))
+            .collect();
+        comments.sort();
+        for &(num, start, _) in &comments {
+            if start {
+                let _ = write!(self.body, r#"<w:commentRangeStart w:id="{num}"/>"#);
+            }
+        }
+        let change = marks.iter().find(|m| m["type"] == "insertion" || m["type"] == "deletion");
+        let deleted = change.is_some_and(|c| c["type"] == "deletion");
+        if let Some(c) = change {
+            let tag = if deleted { "del" } else { "ins" };
+            self.change_id += 1;
+            let _ = write!(self.body, r#"<w:{tag} w:id="{}" w:author="{}""#, self.change_id, esc(c["attrs"]["author"].as_str().unwrap_or("Author")));
+            if let Some(d) = c["attrs"]["date"].as_str() {
+                let _ = write!(self.body, r#" w:date="{}""#, esc(d));
+            }
+            self.body.push('>');
+        }
+        let run_start = |w: &mut Self, extra: &str| {
+            let rpr = rpr(marks, link);
+            w.body.push_str("<w:r>");
+            if !rpr.is_empty() || !extra.is_empty() {
+                let _ = write!(w.body, "<w:rPr>{extra}{rpr}</w:rPr>");
+            }
+        };
         match n["type"].as_str().unwrap_or("") {
             "text" => {
-                let rpr = rpr(n["marks"].as_array().map(Vec::as_slice).unwrap_or(&[]), link);
-                self.body.push_str("<w:r>");
-                if !rpr.is_empty() {
-                    let _ = write!(self.body, "<w:rPr>{rpr}</w:rPr>");
-                }
-                self.text_runs(n["text"].as_str().unwrap_or(""));
+                run_start(self, "");
+                self.text_runs(n["text"].as_str().unwrap_or(""), deleted);
                 self.body.push_str("</w:r>");
             }
             "hardBreak" => self.body.push_str("<w:r><w:br/></w:r>"),
             "image" => self.image(n),
+            "field" => {
+                let instr = if n["attrs"]["kind"] == "pages" { "NUMPAGES" } else { "PAGE" };
+                let _ = write!(self.body, r#"<w:fldSimple w:instr=" {instr} \* MERGEFORMAT ">"#);
+                run_start(self, "");
+                self.body.push_str("<w:t>1</w:t></w:r></w:fldSimple>");
+            }
+            "footnote" => {
+                let end = n["attrs"]["kind"] == "endnote";
+                let (tag, style) = if end { ("endnote", "EndnoteReference") } else { ("footnote", "FootnoteReference") };
+                let id = self.note(&n["attrs"]["content"], tag, style);
+                run_start(self, &format!(r#"<w:rStyle w:val="{style}"/>"#));
+                let _ = write!(self.body, r#"<w:{tag}Reference w:id="{id}"/></w:r>"#);
+            }
             _ => {}
+        }
+        if let Some(c) = change {
+            let _ = write!(self.body, "</w:{}>", if c["type"] == "deletion" { "del" } else { "ins" });
+        }
+        for &(num, _, end) in &comments {
+            if end {
+                let _ = write!(
+                    self.body,
+                    r#"<w:commentRangeEnd w:id="{num}"/><w:r><w:rPr><w:rStyle w:val="CommentReference"/></w:rPr><w:commentReference w:id="{num}"/></w:r>"#
+                );
+            }
         }
     }
 
+    /// Writes a footnote or endnote body; returns its id.
+    fn note(&mut self, content: &Value, tag: &str, style: &str) -> usize {
+        let blocks: Vec<Value> = match content.as_array() {
+            Some(b) if !b.is_empty() => b.clone(),
+            _ => vec![serde_json::json!({"type": "paragraph"})],
+        };
+        let rels = std::mem::take(&mut self.note_rels);
+        let prefix = std::mem::take(&mut self.para_prefix);
+        let (xml, rels) = self.capture(rels, |w| {
+            w.para_prefix = Some(format!(r#"<w:r><w:rPr><w:rStyle w:val="{style}"/></w:rPr><w:{tag}Ref/></w:r><w:r><w:t xml:space="preserve"> </w:t></w:r>"#));
+            w.blocks(&blocks, ParaCtx::default(), 0);
+            w.para_prefix = None;
+            if !w.body.ends_with("</w:p>") {
+                w.body.push_str("<w:p/>");
+            }
+        });
+        self.note_rels = rels;
+        self.para_prefix = prefix;
+        let list = if tag == "endnote" { &mut self.endnotes } else { &mut self.footnotes };
+        list.push(xml);
+        list.len()
+    }
+
+    fn text_box(&mut self, b: &Value) {
+        let max_w = self.text_width / 15.0;
+        let w = b["attrs"]["width"].as_f64().unwrap_or(max_w / 2.0).clamp(24.0, max_w);
+        // Word grows the box to fit its text (spAutoFit); start from an estimate.
+        let lines: f64 = arr(b)
+            .iter()
+            .map(|p| (plain_text(p).chars().count() as f64 * 7.0 / (w - 20.0).max(10.0)).ceil().max(1.0))
+            .sum();
+        let h = lines * 20.0 + 12.0;
+        let (xml, _) = {
+            let rels = std::mem::take(&mut self.rels);
+            let (xml, rels) = self.capture(rels, |w| {
+                w.blocks(arr(b), ParaCtx::default(), 0);
+                if !w.body.ends_with("</w:p>") {
+                    w.body.push_str("<w:p/>");
+                }
+            });
+            self.rels = rels;
+            (xml, ())
+        };
+        self.drawing_id += 1;
+        let idx = self.drawing_id;
+        let (cx, cy) = ((w * 9525.0).round() as i64, (h * 9525.0).round() as i64);
+        let _ = write!(
+            self.body,
+            r#"<w:r><mc:AlternateContent><mc:Choice Requires="wps"><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="{cx}" cy="{cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:docPr id="{idx}" name="Text Box {idx}"/><wp:cNvGraphicFramePr/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:cNvSpPr txBox="1"/><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill><a:ln w="6350"><a:solidFill><a:srgbClr val="000000"/></a:solidFill></a:ln></wps:spPr><wps:txbx><w:txbxContent>{xml}</w:txbxContent></wps:txbx><wps:bodyPr rot="0" vert="horz" wrap="square" lIns="91440" tIns="45720" rIns="91440" bIns="45720" anchor="t" anchorCtr="0"><a:spAutoFit/></wps:bodyPr></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing></mc:Choice></mc:AlternateContent></w:r>"#
+        );
+    }
+
     /// Text content of a run: tabs and newlines become their Word elements.
-    fn text_runs(&mut self, text: &str) {
+    fn text_runs(&mut self, text: &str, deleted: bool) {
         let mut buf = String::new();
+        let t = if deleted { "w:delText" } else { "w:t" };
         let flush = |buf: &mut String, out: &mut String| {
             if !buf.is_empty() {
-                let _ = write!(out, r#"<w:t xml:space="preserve">{}</w:t>"#, esc(buf));
+                let _ = write!(out, r#"<{t} xml:space="preserve">{}</{t}>"#, esc(buf));
                 buf.clear();
             }
         };
@@ -305,19 +551,31 @@ impl Writer {
 
     fn image(&mut self, n: &Value) {
         let a = &n["attrs"];
-        let Some(src) = a["src"].as_str() else { return };
-        let Some((meta, data)) = src.strip_prefix("data:").and_then(|s| s.split_once(',')) else { return };
-        if !meta.ends_with(";base64") {
-            return;
-        }
-        let ext = match meta.trim_end_matches(";base64") {
-            "image/png" => "png",
-            "image/jpeg" | "image/jpg" => "jpeg",
-            "image/gif" => "gif",
-            "image/bmp" => "bmp",
-            _ => return, // the UI converts other formats to PNG before saving
+        let b64 = base64::engine::general_purpose::STANDARD;
+        // Pictures Word stores in formats a browser can't show keep their original bytes.
+        let (ext, bytes) = if let (Some(orig), Some(kind)) = (a["original"].as_str(), a["originalType"].as_str()) {
+            let ext = match kind {
+                "emf" | "emz" | "wmf" | "wmz" | "tif" | "tiff" => kind,
+                _ => return,
+            };
+            let Ok(bytes) = b64.decode(orig.trim()) else { return };
+            (ext, bytes)
+        } else {
+            let Some(src) = a["src"].as_str() else { return };
+            let Some((meta, data)) = src.strip_prefix("data:").and_then(|s| s.split_once(',')) else { return };
+            if !meta.ends_with(";base64") {
+                return;
+            }
+            let ext = match meta.trim_end_matches(";base64") {
+                "image/png" => "png",
+                "image/jpeg" | "image/jpg" => "jpeg",
+                "image/gif" => "gif",
+                "image/bmp" => "bmp",
+                _ => return, // the UI converts other formats to PNG before saving
+            };
+            let Ok(bytes) = b64.decode(data.trim()) else { return };
+            (ext, bytes)
         };
-        let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data.trim()) else { return };
         let natural = imagesize::blob_size(&bytes).ok().map(|s| (s.width as f64, s.height as f64));
         let (mut w, mut h) = match (a["width"].as_f64(), a["height"].as_f64(), natural) {
             (Some(w), Some(h), _) => (w, h),
@@ -338,9 +596,32 @@ impl Writer {
         self.media.push((format!("word/{file}"), bytes));
         let rid = self.rel(REL_IMAGE, file.clone(), false);
         let (cx, cy) = ((w * 9525.0).round() as i64, (h * 9525.0).round() as i64);
+        let graphic = format!(
+            r#"<wp:docPr id="{idx}" name="Picture {idx}"/><wp:cNvGraphicFramePr><a:graphicFrameLocks noChangeAspect="1"/></wp:cNvGraphicFramePr><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="{idx}" name="image{idx}.{ext}"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="{rid}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic>"#
+        );
+        let wrap = match a["wrap"].as_str() {
+            Some("square") => Some(r#"<wp:wrapSquare wrapText="bothSides"/>"#),
+            Some("topBottom") => Some("<wp:wrapTopAndBottom/>"),
+            Some("behind") | Some("front") => Some("<wp:wrapNone/>"),
+            _ => None,
+        };
+        let Some(wrap) = wrap else {
+            let _ = write!(
+                self.body,
+                r#"<w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="{cx}" cy="{cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/>{graphic}</wp:inline></w:drawing></w:r>"#
+            );
+            return;
+        };
+        let align = match a["align"].as_str() {
+            Some(al @ ("right" | "center")) => al,
+            _ => "left",
+        };
+        let behind = a["wrap"] == "behind";
         let _ = write!(
             self.body,
-            r#"<w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="{cx}" cy="{cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:docPr id="{idx}" name="Picture {idx}"/><wp:cNvGraphicFramePr><a:graphicFrameLocks noChangeAspect="1"/></wp:cNvGraphicFramePr><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="{idx}" name="image{idx}.{ext}"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="{rid}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"#
+            r#"<w:r><w:drawing><wp:anchor distT="0" distB="0" distL="114300" distR="114300" simplePos="0" relativeHeight="{}" behindDoc="{}" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="column"><wp:align>{align}</wp:align></wp:positionH><wp:positionV relativeFrom="paragraph"><wp:posOffset>0</wp:posOffset></wp:positionV><wp:extent cx="{cx}" cy="{cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/>{wrap}{graphic}</wp:anchor></w:drawing></w:r>"#,
+            251658240 + idx,
+            behind as u8
         );
     }
 
@@ -452,7 +733,7 @@ impl Writer {
         self.body.push_str("</w:tbl>");
     }
 
-    fn package(self) -> Result<Vec<u8>, String> {
+    fn package(self, even_odd: bool, has_notes: bool) -> Result<Vec<u8>, String> {
         let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
         let opt = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
         let mut put = |path: &str, data: &[u8]| -> Result<(), String> {
@@ -460,14 +741,50 @@ impl Writer {
             zip.write_all(data).map_err(|e| e.to_string())
         };
 
-        put("[Content_Types].xml", CONTENT_TYPES.as_bytes())?;
+        let mut types = CONTENT_TYPES.replace("</Types>", "");
+        for (file, ct, _, _) in &self.parts {
+            let _ = write!(types, r#"<Override PartName="/word/{file}" ContentType="{CT_MAIN}{ct}"/>"#);
+        }
+        types.push_str("</Types>");
+        put("[Content_Types].xml", types.as_bytes())?;
         put("_rels/.rels", ROOT_RELS.as_bytes())?;
         put("docProps/app.xml", APP_XML.as_bytes())?;
         put("docProps/core.xml", CORE_XML.as_bytes())?;
         put("word/styles.xml", STYLES_XML.as_bytes())?;
-        put("word/settings.xml", SETTINGS_XML.as_bytes())?;
+        let mut settings = SETTINGS_XML.to_string();
+        if even_odd {
+            settings = settings.replace("<w:characterSpacingControl", "<w:evenAndOddHeaders/><w:characterSpacingControl");
+        }
+        if has_notes {
+            settings = settings.replace(
+                "<w:compat>",
+                r#"<w:footnotePr><w:footnote w:id="-1"/><w:footnote w:id="0"/></w:footnotePr><w:endnotePr><w:endnote w:id="-1"/><w:endnote w:id="0"/></w:endnotePr><w:compat>"#,
+            );
+        }
+        put("word/settings.xml", settings.as_bytes())?;
         put("word/numbering.xml", numbering_xml(&self.nums).as_bytes())?;
 
+        let rels_xml = |rels: &[Rel]| {
+            let mut x = String::from(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#);
+            for r in rels {
+                let _ = write!(
+                    x,
+                    r#"<Relationship Id="{}" Type="{}" Target="{}"{}/>"#,
+                    r.id,
+                    r.kind,
+                    esc(&r.target),
+                    if r.external { r#" TargetMode="External""# } else { "" }
+                );
+            }
+            x.push_str("</Relationships>");
+            x
+        };
+        for (file, _, xml, rels) in &self.parts {
+            put(&format!("word/{file}"), xml.as_bytes())?;
+            if !rels.is_empty() {
+                put(&format!("word/_rels/{file}.rels"), rels_xml(rels).as_bytes())?;
+            }
+        }
         let mut rels = String::from(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering" Target="numbering.xml"/><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings" Target="settings.xml"/>"#);
         for r in &self.rels {
             let _ = write!(
@@ -538,6 +855,13 @@ fn rpr(marks: &[Value], link: bool) -> String {
     o
 }
 
+fn plain_text(v: &Value) -> String {
+    match v["text"].as_str() {
+        Some(t) => t.to_string(),
+        None => arr(v).iter().map(plain_text).collect(),
+    }
+}
+
 fn numbering_xml(nums: &[(u32, u32, i64)]) -> String {
     let mut x = String::from(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#);
     let bullets = ["\u{F0B7}", "o", "\u{F0A7}"];
@@ -579,7 +903,7 @@ fn numbering_xml(nums: &[(u32, u32, i64)]) -> String {
     x
 }
 
-const CONTENT_TYPES: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Default Extension="jpeg" ContentType="image/jpeg"/><Default Extension="gif" ContentType="image/gif"/><Default Extension="bmp" ContentType="image/bmp"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/><Override PartName="/word/numbering.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/><Override PartName="/word/settings.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml"/><Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/><Override PartName="/docProps/app.xml" ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/></Types>"#;
+const CONTENT_TYPES: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Default Extension="jpeg" ContentType="image/jpeg"/><Default Extension="gif" ContentType="image/gif"/><Default Extension="bmp" ContentType="image/bmp"/><Default Extension="emf" ContentType="image/x-emf"/><Default Extension="emz" ContentType="image/x-emz"/><Default Extension="wmf" ContentType="image/x-wmf"/><Default Extension="wmz" ContentType="image/x-wmz"/><Default Extension="tif" ContentType="image/tiff"/><Default Extension="tiff" ContentType="image/tiff"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/><Override PartName="/word/numbering.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/><Override PartName="/word/settings.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml"/><Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/><Override PartName="/docProps/app.xml" ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/></Types>"#;
 
 const ROOT_RELS: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties" Target="docProps/app.xml"/></Relationships>"#;
 
@@ -601,6 +925,9 @@ const STYLES_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes
 <w:style w:type="paragraph" w:styleId="ListParagraph"><w:name w:val="List Paragraph"/><w:basedOn w:val="Normal"/><w:uiPriority w:val="34"/><w:qFormat/><w:pPr><w:ind w:left="720"/><w:contextualSpacing/></w:pPr></w:style>
 <w:style w:type="character" w:default="1" w:styleId="DefaultParagraphFont"><w:name w:val="Default Paragraph Font"/><w:uiPriority w:val="1"/><w:semiHidden/><w:unhideWhenUsed/></w:style>
 <w:style w:type="character" w:styleId="Hyperlink"><w:name w:val="Hyperlink"/><w:basedOn w:val="DefaultParagraphFont"/><w:uiPriority w:val="99"/><w:unhideWhenUsed/><w:rPr><w:color w:val="0563C1"/><w:u w:val="single"/></w:rPr></w:style>
+<w:style w:type="character" w:styleId="FootnoteReference"><w:name w:val="footnote reference"/><w:basedOn w:val="DefaultParagraphFont"/><w:uiPriority w:val="99"/><w:unhideWhenUsed/><w:rPr><w:vertAlign w:val="superscript"/></w:rPr></w:style>
+<w:style w:type="character" w:styleId="EndnoteReference"><w:name w:val="endnote reference"/><w:basedOn w:val="DefaultParagraphFont"/><w:uiPriority w:val="99"/><w:unhideWhenUsed/><w:rPr><w:vertAlign w:val="superscript"/></w:rPr></w:style>
+<w:style w:type="character" w:styleId="CommentReference"><w:name w:val="annotation reference"/><w:basedOn w:val="DefaultParagraphFont"/><w:uiPriority w:val="99"/><w:unhideWhenUsed/><w:rPr><w:sz w:val="16"/><w:szCs w:val="16"/></w:rPr></w:style>
 <w:style w:type="table" w:default="1" w:styleId="TableNormal"><w:name w:val="Normal Table"/><w:uiPriority w:val="99"/><w:semiHidden/><w:unhideWhenUsed/><w:tblPr><w:tblInd w:w="0" w:type="dxa"/><w:tblCellMar><w:top w:w="0" w:type="dxa"/><w:left w:w="108" w:type="dxa"/><w:bottom w:w="0" w:type="dxa"/><w:right w:w="108" w:type="dxa"/></w:tblCellMar></w:tblPr></w:style>
 <w:style w:type="table" w:styleId="TableGrid"><w:name w:val="Table Grid"/><w:basedOn w:val="TableNormal"/><w:uiPriority w:val="39"/><w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:tblPr><w:tblBorders><w:top w:val="single" w:sz="4" w:space="0" w:color="auto"/><w:left w:val="single" w:sz="4" w:space="0" w:color="auto"/><w:bottom w:val="single" w:sz="4" w:space="0" w:color="auto"/><w:right w:val="single" w:sz="4" w:space="0" w:color="auto"/><w:insideH w:val="single" w:sz="4" w:space="0" w:color="auto"/><w:insideV w:val="single" w:sz="4" w:space="0" w:color="auto"/></w:tblBorders></w:tblPr></w:style>
 </w:styles>"#;

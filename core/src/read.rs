@@ -3,6 +3,7 @@
 use base64::Engine;
 use roxmltree::{Document, Node};
 use serde_json::{json, Map, Value};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{Cursor, Read};
 
@@ -127,11 +128,50 @@ struct Ctx {
     default_para_style: Option<String>,
     default_ppr: ParaProps,
     default_rpr: RunProps,
-    rels: HashMap<String, (String, bool)>, // id -> (target, external)
+    /// Relationships of the part being read (document, a header, footnotes, ...).
+    rels: RefCell<Rels>,
     files: HashMap<String, Vec<u8>>,
     numbering: HashMap<String, HashMap<u32, ListLevel>>,
     theme_major: Option<String>,
     theme_minor: Option<String>,
+    footnotes: HashMap<String, Vec<Value>>,
+    endnotes: HashMap<String, Vec<Value>>,
+    comments: Map<String, Value>,
+    /// Comments whose range is open at the current point of the document.
+    open_comments: RefCell<Vec<String>>,
+    /// Width of the text column in twips (to tell left from right floats).
+    text_width: f64,
+}
+
+#[derive(Clone)]
+struct Rel {
+    target: String,
+    external: bool,
+    kind: String,
+}
+
+type Rels = HashMap<String, Rel>;
+
+fn load_rels(files: &HashMap<String, Vec<u8>>, part: &str) -> Rels {
+    let (dir, file) = part.rsplit_once('/').unwrap_or(("", part));
+    let mut out = HashMap::new();
+    let Some(x) = text_of(files, &format!("{dir}/_rels/{file}.rels")) else { return out };
+    let Ok(d) = Document::parse(&x) else { return out };
+    for r in d.root_element().children().filter(|n| n.is_element()) {
+        if let (Some(id), Some(t)) = (attr(&r, "Id"), attr(&r, "Target")) {
+            let external = attr(&r, "TargetMode") == Some("External");
+            let target = if external {
+                t.to_string()
+            } else if let Some(abs) = t.strip_prefix('/') {
+                abs.to_string()
+            } else {
+                normalize(&format!("{dir}/{t}"))
+            };
+            let kind = attr(&r, "Type").and_then(|t| t.rsplit('/').next()).unwrap_or("").to_string();
+            out.insert(id.to_string(), Rel { target, external, kind });
+        }
+    }
+    out
 }
 
 /// Anything that ends up in a block list before list items are grouped.
@@ -163,21 +203,27 @@ pub fn read_docx(bytes: &[u8]) -> Result<Imported, String> {
     let main_path = find_main_part(&files).unwrap_or_else(|| "word/document.xml".to_string());
     let main_xml = text_of(&files, &main_path).ok_or("The file has no word/document.xml – is it a Word document?")?;
     let dir = main_path.rsplit_once('/').map(|(d, _)| d.to_string()).unwrap_or_default();
-    let part_name = main_path.rsplit('/').next().unwrap_or("document.xml");
 
+    let doc_rels = load_rels(&files, &main_path);
     let mut ctx = Ctx {
         styles: HashMap::new(),
         default_para_style: None,
         default_ppr: ParaProps::default(),
         default_rpr: RunProps::default(),
-        rels: HashMap::new(),
+        rels: RefCell::new(doc_rels.clone()),
         files: HashMap::new(),
         numbering: HashMap::new(),
         theme_major: None,
         theme_minor: None,
+        footnotes: HashMap::new(),
+        endnotes: HashMap::new(),
+        comments: Map::new(),
+        open_comments: RefCell::new(Vec::new()),
+        text_width: 9360.0,
     };
+    let part_of = |kind: &str| doc_rels.values().find(|r| r.kind == kind && !r.external).map(|r| r.target.clone());
 
-    if let Some(x) = text_of(&files, &format!("{dir}/theme/theme1.xml")) {
+    if let Some(x) = text_of(&files, &part_of("theme").unwrap_or_else(|| format!("{dir}/theme/theme1.xml"))) {
         if let Ok(d) = Document::parse(&x) {
             for n in d.descendants().filter(|n| n.is_element()) {
                 if name(&n) == "majorFont" || name(&n) == "minorFont" {
@@ -187,33 +233,20 @@ pub fn read_docx(bytes: &[u8]) -> Result<Imported, String> {
             }
         }
     }
-    if let Some(x) = text_of(&files, &format!("{dir}/_rels/{part_name}.rels")) {
-        if let Ok(d) = Document::parse(&x) {
-            for r in d.root_element().children().filter(|n| n.is_element()) {
-                if let (Some(id), Some(t)) = (attr(&r, "Id"), attr(&r, "Target")) {
-                    let ext = attr(&r, "TargetMode") == Some("External");
-                    let target = if ext {
-                        t.to_string()
-                    } else if let Some(abs) = t.strip_prefix('/') {
-                        abs.to_string()
-                    } else {
-                        normalize(&format!("{dir}/{t}"))
-                    };
-                    ctx.rels.insert(id.to_string(), (target, ext));
-                }
-            }
-        }
-    }
-    if let Some(x) = text_of(&files, &format!("{dir}/styles.xml")) {
+    if let Some(x) = text_of(&files, &part_of("styles").unwrap_or_else(|| format!("{dir}/styles.xml"))) {
         if let Ok(d) = Document::parse(&x) {
             ctx.load_styles(&d);
         }
     }
-    if let Some(x) = text_of(&files, &format!("{dir}/numbering.xml")) {
+    if let Some(x) = text_of(&files, &part_of("numbering").unwrap_or_else(|| format!("{dir}/numbering.xml"))) {
         if let Ok(d) = Document::parse(&x) {
             ctx.load_numbering(&d);
         }
     }
+    let even_odd = part_of("settings")
+        .and_then(|p| text_of(&files, &p))
+        .and_then(|x| Document::parse(&x).ok().map(|d| flag(&d.root_element(), "evenAndOddHeaders") == Some(true)))
+        .unwrap_or(false);
     ctx.files = files;
 
     let d = Document::parse(&main_xml).map_err(|e| format!("Corrupt document.xml: {e}"))?;
@@ -224,15 +257,90 @@ pub fn read_docx(bytes: &[u8]) -> Result<Imported, String> {
         .ok_or("document.xml has no body")?;
 
     let mut page = PageSetup::default();
-    if let Some(sect) = child(&body, "sectPr") {
-        read_section(&sect, &mut page);
+    let sect = child(&body, "sectPr");
+    if let Some(sect) = &sect {
+        read_section(sect, &mut page);
+    }
+    ctx.text_width = ((page.width - page.margin_left - page.margin_right) * 1440.0).max(1440.0);
+
+    // Parts the body refers to: notes and comments first, so references resolve.
+    if let Some(p) = part_of("footnotes") {
+        ctx.footnotes = ctx.read_notes(&p, "footnote");
+    }
+    if let Some(p) = part_of("endnotes") {
+        ctx.endnotes = ctx.read_notes(&p, "endnote");
+    }
+    if let Some(p) = part_of("comments") {
+        ctx.comments = ctx.read_comments(&p);
     }
 
     let mut content = ctx.blocks(&body);
     if content.is_empty() {
         content.push(json!({"type": "paragraph"}));
     }
-    Ok(Imported { doc: json!({"type": "doc", "content": content}), page })
+
+    // Headers and footers of the (last) section.
+    let mut headers = Map::new();
+    let mut footers = Map::new();
+    let mut title_page = false;
+    if let Some(sect) = &sect {
+        title_page = flag(sect, "titlePg") == Some(true);
+        for r in sect.children().filter(|n| n.is_element()) {
+            let which = match name(&r) {
+                "headerReference" => &mut headers,
+                "footerReference" => &mut footers,
+                _ => continue,
+            };
+            let kind = attr(&r, "type").unwrap_or("default").to_string();
+            let Some(rel) = attr(&r, "id").and_then(|id| doc_rels.get(id)) else { continue };
+            if let Some(blocks) = ctx.read_part_blocks(&rel.target) {
+                which.insert(kind, json!({"type": "doc", "content": blocks}));
+            }
+        }
+    }
+
+    let mut attrs = Map::new();
+    if !headers.is_empty() {
+        attrs.insert("headers".into(), Value::Object(headers));
+    }
+    if !footers.is_empty() {
+        attrs.insert("footers".into(), Value::Object(footers));
+    }
+    if title_page {
+        attrs.insert("titlePage".into(), json!(true));
+    }
+    if even_odd {
+        attrs.insert("evenOdd".into(), json!(true));
+    }
+    // Keep only comments that are anchored somewhere in the text.
+    let used = used_comment_ids(&content);
+    let comments: Map<String, Value> = ctx.comments.iter().filter(|(k, _)| used.contains(*k)).map(|(k, v)| (k.clone(), v.clone())).collect();
+    if !comments.is_empty() {
+        attrs.insert("comments".into(), Value::Object(comments));
+    }
+    let mut doc = json!({"type": "doc", "content": content});
+    if !attrs.is_empty() {
+        doc["attrs"] = Value::Object(attrs);
+    }
+    Ok(Imported { doc, page })
+}
+
+fn used_comment_ids(blocks: &[Value]) -> std::collections::HashSet<String> {
+    fn walk(v: &Value, out: &mut std::collections::HashSet<String>) {
+        if let Some(ms) = v["marks"].as_array() {
+            for m in ms.iter().filter(|m| m["type"] == "comment") {
+                if let Some(id) = m["attrs"]["id"].as_str() {
+                    out.insert(id.to_string());
+                }
+            }
+        }
+        if let Some(c) = v["content"].as_array() {
+            c.iter().for_each(|c| walk(c, out));
+        }
+    }
+    let mut out = std::collections::HashSet::new();
+    blocks.iter().for_each(|b| walk(b, &mut out));
+    out
 }
 
 fn find_main_part(files: &HashMap<String, Vec<u8>>) -> Option<String> {
@@ -334,6 +442,69 @@ impl Ctx {
             }
             self.numbering.insert(id.to_string(), levels);
         }
+    }
+
+    /// Parse the blocks of another part (header, footer) with that part's relationships.
+    fn read_part_blocks(&self, path: &str) -> Option<Vec<Value>> {
+        let x = text_of(&self.files, path)?;
+        let d = Document::parse(&x).ok()?;
+        let saved = self.rels.replace(load_rels(&self.files, path));
+        let blocks = self.blocks(&d.root_element());
+        self.rels.replace(saved);
+        Some(blocks)
+    }
+
+    fn read_notes(&self, path: &str, tag: &str) -> HashMap<String, Vec<Value>> {
+        let mut out = HashMap::new();
+        let Some(x) = text_of(&self.files, path) else { return out };
+        let Ok(d) = Document::parse(&x) else { return out };
+        let saved = self.rels.replace(load_rels(&self.files, path));
+        for n in d.root_element().children().filter(|n| n.is_element() && name(n) == tag) {
+            if matches!(attr(&n, "type"), Some("separator") | Some("continuationSeparator") | Some("continuationNotice")) {
+                continue;
+            }
+            if let Some(id) = attr(&n, "id") {
+                let mut blocks = self.blocks(&n);
+                trim_leading_space(&mut blocks);
+                out.insert(id.to_string(), blocks);
+            }
+        }
+        self.rels.replace(saved);
+        out
+    }
+
+    fn read_comments(&self, path: &str) -> Map<String, Value> {
+        let mut out = Map::new();
+        let Some(x) = text_of(&self.files, path) else { return out };
+        let Ok(d) = Document::parse(&x) else { return out };
+        for c in d.root_element().children().filter(|n| n.is_element() && name(n) == "comment") {
+            let Some(id) = attr(&c, "id") else { continue };
+            let text = c
+                .children()
+                .filter(|p| p.is_element() && name(p) == "p")
+                .map(|p| {
+                    p.descendants()
+                        .filter(|t| t.is_element())
+                        .map(|t| match name(&t) {
+                            "t" => t.text().unwrap_or("").to_string(),
+                            "tab" => "\t".into(),
+                            "br" => "\n".into(),
+                            _ => String::new(),
+                        })
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let mut v = json!({"author": attr(&c, "author").unwrap_or(""), "text": text});
+            if let Some(i) = attr(&c, "initials") {
+                v["initials"] = json!(i);
+            }
+            if let Some(date) = attr(&c, "date") {
+                v["date"] = json!(date);
+            }
+            out.insert(id.to_string(), v);
+        }
+        out
     }
 
     fn style_chain(&self, id: &str) -> Vec<&Style> {
@@ -473,6 +644,17 @@ fn parse_ppr(p: &Node) -> ParaProps {
     o
 }
 
+fn trim_leading_space(blocks: &mut [Value]) {
+    if let Some(first) = blocks.first_mut().and_then(|b| b["content"].as_array_mut()).and_then(|c| c.first_mut()) {
+        if let Some(t) = first["text"].as_str() {
+            first["text"] = json!(t.trim_start());
+        }
+    }
+    if let Some(c) = blocks.first_mut().and_then(|b| b["content"].as_array_mut()) {
+        c.retain(|n| n["type"] != "text" || n["text"].as_str().is_some_and(|t| !t.is_empty()));
+    }
+}
+
 fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
@@ -497,8 +679,25 @@ impl Ctx {
                     }
                 }
                 "customXml" | "ins" | "moveTo" | "AlternateContent" | "Choice" => self.collect_blocks(&n, out),
+                "commentRangeStart" => self.open_comment(&n),
+                "commentRangeEnd" => self.close_comment(&n),
                 _ => {}
             }
+        }
+    }
+
+    fn open_comment(&self, n: &Node) {
+        if let Some(id) = attr(n, "id").filter(|id| self.comments.contains_key(*id)) {
+            let mut open = self.open_comments.borrow_mut();
+            if !open.iter().any(|o| o == id) {
+                open.push(id.to_string());
+            }
+        }
+    }
+
+    fn close_comment(&self, n: &Node) {
+        if let Some(id) = attr(n, "id") {
+            self.open_comments.borrow_mut().retain(|o| o != id);
         }
     }
 
@@ -534,7 +733,8 @@ impl Ctx {
             (*lvl, l)
         });
 
-        let only_break = content.is_empty() && (st.break_after || st.break_before);
+        // A paragraph that only carried a page break or text boxes adds nothing itself.
+        let only_break = content.is_empty() && (st.break_after || st.break_before || !st.after.is_empty());
         if !only_break {
             let mut node = Map::new();
             match (list.is_none(), self.heading_level(&ppr)) {
@@ -562,6 +762,9 @@ impl Ctx {
                 None => out.push(Item::Block(node)),
             }
         }
+        for tb in st.after.drain(..) {
+            out.push(Item::Block(tb));
+        }
         if st.break_after {
             out.push(Item::Block(json!({"type": "pageBreak"})));
         }
@@ -573,17 +776,36 @@ impl Ctx {
                 "r" => self.run(&n, base, link, look, st),
                 "hyperlink" => {
                     let href = attr(&n, "id")
-                        .and_then(|id| self.rels.get(id))
-                        .filter(|(_, ext)| *ext)
-                        .map(|(t, _)| t.as_str());
-                    self.inlines(&n, base, href.or(link), look, st);
+                        .and_then(|id| self.rels.borrow().get(id).cloned())
+                        .filter(|r| r.external)
+                        .map(|r| r.target);
+                    self.inlines(&n, base, href.as_deref().or(link), look, st);
                 }
                 "sdt" => {
                     if let Some(c) = child(&n, "sdtContent") {
                         self.inlines(&c, base, link, look, st)
                     }
                 }
-                "ins" | "smartTag" | "customXml" | "fldSimple" | "moveTo" | "dir" | "bdo" => self.inlines(&n, base, link, look, st),
+                "ins" | "moveTo" | "del" | "moveFrom" => {
+                    let kind = if matches!(name(&n), "ins" | "moveTo") { "insertion" } else { "deletion" };
+                    let mut a = Map::new();
+                    if let Some(v) = attr(&n, "author") {
+                        a.insert("author".into(), json!(v));
+                    }
+                    if let Some(v) = attr(&n, "date") {
+                        a.insert("date".into(), json!(v));
+                    }
+                    let prev = st.change.replace(json!({"type": kind, "attrs": a}));
+                    self.inlines(&n, base, link, look, st);
+                    st.change = prev;
+                }
+                "fldSimple" => match field_kind(attr(&n, "instr").unwrap_or("")) {
+                    Some(kind) => st.field(kind, base, link, look),
+                    None => self.inlines(&n, base, link, look, st),
+                },
+                "smartTag" | "customXml" | "dir" | "bdo" => self.inlines(&n, base, link, look, st),
+                "commentRangeStart" => self.open_comment(&n),
+                "commentRangeEnd" => self.close_comment(&n),
                 _ => {}
             }
         }
@@ -600,9 +822,57 @@ impl Ctx {
         if let Some(x) = &rpr {
             props.merge(&self.parse_rpr(x));
         }
-        let marks = marks_for(&props, link, look);
+        let mut marks = marks_for(&props, link, look);
+        for id in self.open_comments.borrow().iter() {
+            marks.push(json!({"type": "comment", "attrs": {"id": id}}));
+        }
+        if let Some(ch) = &st.change {
+            marks.push(ch.clone());
+        }
         for c in r.children().filter(|n| n.is_element()) {
+            if st.in_field_result() && matches!(name(&c), "t" | "tab" | "br" | "cr" | "noBreakHyphen" | "sym") {
+                continue; // a PAGE/NUMPAGES result is recomputed by the editor
+            }
             match name(&c) {
+                "fldChar" => match attr(&c, "fldCharType") {
+                    Some("begin") => st.fields.push(Fld::default()),
+                    Some("separate") => {
+                        if let Some(f) = st.fields.last_mut() {
+                            f.result = true;
+                            if let Some(kind) = field_kind(&f.instr) {
+                                f.emitted = true;
+                                f.hide = true;
+                                st.nodes.push(field_node(kind, &marks));
+                            }
+                        }
+                    }
+                    Some("end") => {
+                        if let Some(f) = st.fields.pop() {
+                            if !f.emitted {
+                                if let Some(kind) = field_kind(&f.instr) {
+                                    st.nodes.push(field_node(kind, &marks));
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+                "instrText" => {
+                    if let Some(f) = st.fields.last_mut().filter(|f| !f.result) {
+                        f.instr.push_str(c.text().unwrap_or(""));
+                    }
+                }
+                "footnoteReference" | "endnoteReference" => {
+                    let kind = if name(&c) == "footnoteReference" { "footnote" } else { "endnote" };
+                    let notes = if kind == "footnote" { &self.footnotes } else { &self.endnotes };
+                    if let Some(blocks) = attr(&c, "id").and_then(|id| notes.get(id)) {
+                        let content = if blocks.is_empty() { vec![json!({"type": "paragraph"})] } else { blocks.clone() };
+                        st.nodes.push(json!({"type": "footnote", "attrs": {"kind": kind, "content": content}}));
+                    }
+                }
+                "delText" if st.change.as_ref().is_some_and(|c| c["type"] == "deletion") => {
+                    st.text(c.text().unwrap_or(""), &marks);
+                }
                 "t" => {
                     let t = c.text().unwrap_or("");
                     let t = if props.caps == Some(true) { t.to_uppercase() } else { t.to_string() };
@@ -626,7 +896,15 @@ impl Ctx {
                 },
                 "cr" => st.nodes.push(json!({"type": "hardBreak"})),
                 "drawing" | "pict" | "AlternateContent" | "object" => {
-                    if let Some(img) = self.image(&c) {
+                    if let Some(tb) = self.text_box(&c) {
+                        st.after.push(tb);
+                    } else if let Some(mut img) = self.image(&c) {
+                        if !marks.is_empty() {
+                            let keep: Vec<Value> = marks.iter().filter(|m| matches!(m["type"].as_str(), Some("insertion" | "deletion" | "comment" | "link"))).cloned().collect();
+                            if !keep.is_empty() {
+                                img["marks"] = json!(keep);
+                            }
+                        }
                         st.nodes.push(img);
                     }
                 }
@@ -647,29 +925,105 @@ impl Ctx {
             let d = n.descendants().find(|d| d.is_element() && name(d) == "imagedata")?;
             (attr(&d, "id")?, None)
         };
-        let (target, ext) = self.rels.get(rid)?;
-        if *ext {
+        let rel = self.rels.borrow().get(rid).cloned()?;
+        if rel.external {
             return None;
         }
-        let bytes = self.files.get(target)?;
-        let lower = target.to_ascii_lowercase();
-        let mime = match lower.rsplit('.').next()? {
-            "png" => "image/png",
-            "jpg" | "jpeg" | "jpe" => "image/jpeg",
-            "gif" => "image/gif",
-            "bmp" => "image/bmp",
-            "svg" => "image/svg+xml",
-            "webp" => "image/webp",
-            _ => return None, // EMF/WMF/TIFF cannot be displayed in a web view
-        };
-        let src = format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes));
+        let bytes = self.files.get(&rel.target)?;
+        let lower = rel.target.to_ascii_lowercase();
+        let ext = lower.rsplit('.').next()?.to_string();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+        let size = extent.map(|(cx, cy)| ((cx / 9525.0).round() as i64, (cy / 9525.0).round() as i64));
         let mut attrs = Map::new();
-        attrs.insert("src".into(), json!(src));
-        if let Some((cx, cy)) = extent {
-            attrs.insert("width".into(), json!((cx / 9525.0).round() as i64));
-            attrs.insert("height".into(), json!((cy / 9525.0).round() as i64));
+        let mime = match ext.as_str() {
+            "png" => Some("image/png"),
+            "jpg" | "jpeg" | "jpe" => Some("image/jpeg"),
+            "gif" => Some("image/gif"),
+            "bmp" => Some("image/bmp"),
+            "svg" => Some("image/svg+xml"),
+            "webp" => Some("image/webp"),
+            _ => None,
+        };
+        match mime {
+            Some(mime) => {
+                attrs.insert("src".into(), json!(format!("data:{mime};base64,{b64}")));
+            }
+            None => {
+                // EMF/WMF/TIFF: a web view cannot draw these. Keep the original
+                // bytes for saving and show a placeholder (the desktop app
+                // replaces it with a rendered preview where it can).
+                let kind = match ext.as_str() {
+                    "emf" | "emz" => "emf",
+                    "wmf" | "wmz" => "wmf",
+                    "tif" | "tiff" => "tiff",
+                    _ => return None,
+                };
+                let (w, h) = size.unwrap_or((200, 150));
+                attrs.insert("src".into(), json!(placeholder_svg(kind, w, h)));
+                attrs.insert("original".into(), json!(b64));
+                attrs.insert("originalType".into(), json!(if ext.ends_with('z') { ext.clone() } else { kind.to_string() }));
+            }
+        }
+        if let Some((w, h)) = size {
+            attrs.insert("width".into(), json!(w));
+            attrs.insert("height".into(), json!(h));
+        }
+        if let Some(anchor) = n.descendants().find(|d| d.is_element() && name(d) == "anchor") {
+            let (wrap, align) = self.float_layout(&anchor, size.map(|s| s.0 as f64 * 15.0).unwrap_or(0.0));
+            attrs.insert("wrap".into(), json!(wrap));
+            attrs.insert("align".into(), json!(align));
         }
         Some(json!({"type": "image", "attrs": attrs}))
+    }
+
+    /// Wrapping style and horizontal side of a floating (anchored) drawing.
+    fn float_layout(&self, anchor: &Node, width_twips: f64) -> (&'static str, &'static str) {
+        let kid = |n: &str| child(anchor, n);
+        let wrap = if kid("wrapTopAndBottom").is_some() {
+            "topBottom"
+        } else if kid("wrapSquare").is_some() || kid("wrapTight").is_some() || kid("wrapThrough").is_some() {
+            "square"
+        } else if attr(anchor, "behindDoc").is_some_and(|v| v == "1" || v == "true") {
+            "behind"
+        } else {
+            "front"
+        };
+        let align = match kid("positionH").and_then(|p| child(&p, "align")).and_then(|a| a.text()) {
+            Some("right") | Some("outside") => "right",
+            Some("center") => "center",
+            Some(_) => "left",
+            None => {
+                let off = kid("positionH").and_then(|p| child(&p, "posOffset")).and_then(|o| num(o.text())).unwrap_or(0.0) / 635.0;
+                if off + width_twips / 2.0 > self.text_width / 2.0 { "right" } else { "left" }
+            }
+        };
+        (wrap, align)
+    }
+
+    /// A text box (DrawingML or VML) as a block holding its paragraphs.
+    fn text_box(&self, n: &Node) -> Option<Value> {
+        let content = n.descendants().find(|d| d.is_element() && name(d) == "txbxContent")?;
+        let mut blocks = self.blocks(&content);
+        if blocks.is_empty() {
+            blocks.push(json!({"type": "paragraph"}));
+        }
+        let width = n
+            .descendants()
+            .find(|d| d.is_element() && name(d) == "extent")
+            .and_then(|e| num(attr(&e, "cx")))
+            .map(|cx| (cx / 9525.0).round() as i64)
+            .or_else(|| {
+                let style = n.descendants().find(|d| d.is_element() && attr(d, "style").is_some()).and_then(|d| attr(&d, "style"))?;
+                let w = style.split(';').find_map(|kv| kv.trim().strip_prefix("width:"))?;
+                let w = w.trim();
+                let pt: f64 = w.trim_end_matches("pt").trim_end_matches("px").parse().ok()?;
+                Some(if w.ends_with("pt") { (pt * 4.0 / 3.0).round() as i64 } else { pt.round() as i64 })
+            });
+        let mut attrs = Map::new();
+        if let Some(w) = width.filter(|w| *w > 0) {
+            attrs.insert("width".into(), json!(w));
+        }
+        Some(json!({"type": "textBox", "attrs": attrs, "content": blocks}))
     }
 
     fn table(&self, tbl: &Node) -> Value {
@@ -756,9 +1110,63 @@ struct InlineState {
     nodes: Vec<Value>,
     break_before: bool,
     break_after: bool,
+    /// Blocks (text boxes) found inside the paragraph, placed after it.
+    after: Vec<Value>,
+    /// Tracked-change mark (insertion/deletion) for runs being read.
+    change: Option<Value>,
+    /// Complex fields (fldChar begin/separate/end) currently open.
+    fields: Vec<Fld>,
+}
+
+#[derive(Default)]
+struct Fld {
+    instr: String,
+    result: bool,
+    emitted: bool,
+    hide: bool,
+}
+
+/// PAGE and NUMPAGES fields become live fields; others keep their result text.
+fn field_kind(instr: &str) -> Option<&'static str> {
+    match instr.split_whitespace().next().map(str::to_ascii_uppercase).as_deref() {
+        Some("PAGE") => Some("page"),
+        Some("NUMPAGES") | Some("SECTIONPAGES") => Some("pages"),
+        _ => None,
+    }
+}
+
+fn field_node(kind: &str, marks: &[Value]) -> Value {
+    let mut n = json!({"type": "field", "attrs": {"kind": kind}});
+    let keep: Vec<Value> = marks.iter().filter(|m| !matches!(m["type"].as_str(), Some("link" | "comment"))).cloned().collect();
+    if !keep.is_empty() {
+        n["marks"] = json!(keep);
+    }
+    n
+}
+
+fn placeholder_svg(kind: &str, w: i64, h: i64) -> String {
+    let label = format!("{} picture", kind.to_uppercase());
+    let svg = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}"><rect x="0.5" y="0.5" width="{}" height="{}" fill="#f4f4f4" stroke="#b0b0b0" stroke-dasharray="4 3"/><text x="50%" y="50%" font-family="Segoe UI,Arial,sans-serif" font-size="12" fill="#707070" text-anchor="middle" dominant-baseline="middle">{label}</text></svg>"##,
+        (w - 1).max(1),
+        (h - 1).max(1)
+    );
+    format!("data:image/svg+xml;base64,{}", base64::engine::general_purpose::STANDARD.encode(svg))
 }
 
 impl InlineState {
+    fn in_field_result(&self) -> bool {
+        self.fields.iter().any(|f| f.hide)
+    }
+
+    fn field(&mut self, kind: &str, base: &RunProps, link: Option<&str>, look: Look) {
+        let mut marks = marks_for(base, link, look);
+        if let Some(c) = &self.change {
+            marks.push(c.clone());
+        }
+        self.nodes.push(field_node(kind, &marks));
+    }
+
     fn text(&mut self, t: &str, marks: &[Value]) {
         if t.is_empty() {
             return;
