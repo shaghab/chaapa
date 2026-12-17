@@ -153,9 +153,12 @@ const chrome = setupChrome({
   author: () => me,
   onSubEditor: (sub, kind) => {
     subEditor?.off('transaction', scheduleUI)
+    subEditor?.off('update', markDirty)
     subEditor = sub
     subKind = kind
     sub?.on('transaction', scheduleUI)
+    // Typing in a header, footer or note is an edit to the document.
+    sub?.on('update', markDirty)
     scheduleUI()
   },
 })
@@ -270,6 +273,8 @@ async function openDocument(path?: string) {
 async function saveDocument(saveAs: boolean): Promise<boolean> {
   try {
     showBusy(true)
+    // An open header, footer or note editor holds edits the document doesn't have yet.
+    chrome.flush()
     // Snapshot first: the user can keep typing while images convert and the file is written.
     const revision = app.revision
     const json = editor.getJSON()

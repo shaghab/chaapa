@@ -176,6 +176,16 @@ export function setupChrome(ctx: ChromeContext) {
     ctx.onSubEditor(e, kind)
   }
 
+  /** Copies what has been typed in the open header/footer/note editor into the document, keeping it open. */
+  function flush() {
+    if (!sub) return
+    const blocks = sub.editor.getJSON().content ?? []
+    const json = JSON.stringify(blocks)
+    if (json === sub.start) return
+    sub.start = json
+    sub.commit(blocks)
+  }
+
   /** Closes the open header/footer/note editor, saving what was typed. */
   function close() {
     if (!sub) return
@@ -408,6 +418,7 @@ export function setupChrome(ctx: ChromeContext) {
   return {
     render,
     measureNotes,
+    flush,
     close,
     editHeaderFooter,
     editNote,
