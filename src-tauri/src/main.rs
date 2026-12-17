@@ -147,13 +147,19 @@ async fn show_error(window: WebviewWindow, message: String) {
     window.dialog().message(message).title("Chaapa").parent(&window).kind(MessageDialogKind::Error).blocking_show();
 }
 
+/// The signed-in user's name, used as the author of comments and tracked changes.
+#[tauri::command]
+fn user_name() -> Option<String> {
+    ["USERNAME", "USER"].iter().find_map(|k| std::env::var(k).ok()).filter(|s| !s.trim().is_empty())
+}
+
 fn main() {
     let launch = std::env::args_os().skip(1).map(PathBuf::from).find(|p| p.is_file());
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .manage(LaunchFile(launch))
-        .invoke_handler(tauri::generate_handler![open_dialog, open_path, launch_file, read_image, open_url, save, ask_save_changes, show_error])
+        .invoke_handler(tauri::generate_handler![open_dialog, open_path, launch_file, read_image, open_url, save, ask_save_changes, show_error, user_name])
         .setup(|app| {
             if let Some(w) = app.get_webview_window("main") {
                 let _ = w.set_focus();

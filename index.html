@@ -25,8 +25,11 @@
         <button class="tab active" data-tab="home">Home</button>
         <button class="tab" data-tab="insert">Insert</button>
         <button class="tab" data-tab="layout">Layout</button>
+        <button class="tab" data-tab="review">Review</button>
         <button class="tab" data-tab="view">View</button>
         <button class="tab contextual" data-tab="table" hidden>Table</button>
+        <button class="tab contextual" data-tab="picture" hidden>Picture</button>
+        <button class="tab contextual" data-tab="hf" hidden>Header &amp; Footer</button>
       </nav>
 
       <section class="ribbon">
@@ -158,6 +161,21 @@
           </div>
           <div class="group">
             <div class="group-body">
+              <button class="big" data-cmd="newComment" title="New Comment (Ctrl+Alt+M)"><i data-lucide="message-square-plus"></i><span>Comment</span></button>
+            </div>
+            <div class="group-label">Comments</div>
+          </div>
+          <div class="group">
+            <div class="group-body">
+              <button class="big" data-cmd="header" title="Edit the header (or double-click the top of a page)"><i data-lucide="panel-top"></i><span>Header</span></button>
+              <button class="big" data-cmd="footer" title="Edit the footer (or double-click the bottom of a page)"><i data-lucide="panel-bottom"></i><span>Footer</span></button>
+              <button class="big" data-cmd="pageNumber" title="Add page numbers to the footer"><i data-lucide="hash"></i><span>Page Number</span></button>
+            </div>
+            <div class="group-label">Header &amp; Footer</div>
+          </div>
+          <div class="group">
+            <div class="group-body">
+              <button class="big" data-cmd="textBox" title="Text Box"><i data-lucide="square-dashed-text"></i><span>Text Box</span></button>
               <button class="big" data-cmd="hr" title="Horizontal Line"><i data-lucide="minus"></i><span>Line</span></button>
               <button class="big" data-cmd="date" title="Insert today's date"><i data-lucide="calendar"></i><span>Date</span></button>
             </div>
@@ -183,6 +201,50 @@
           </div>
         </div>
 
+        <!-- REVIEW -->
+        <div class="panel" data-panel="review">
+          <div class="group">
+            <div class="group-body">
+              <button class="big" data-cmd="footnote" title="Insert Footnote (Ctrl+Alt+F)"><i data-lucide="superscript"></i><span>Footnote</span></button>
+              <button class="big" data-cmd="endnote" title="Insert Endnote (Ctrl+Alt+D)"><i data-lucide="list-end"></i><span>Endnote</span></button>
+            </div>
+            <div class="group-label">Footnotes</div>
+          </div>
+          <div class="group">
+            <div class="group-body">
+              <button class="big" data-cmd="newComment" title="New Comment (Ctrl+Alt+M)"><i data-lucide="message-square-plus"></i><span>New Comment</span></button>
+              <div class="stack">
+                <button data-cmd="deleteComment" title="Delete Comment"><i data-lucide="message-square-x"></i><span>Delete</span></button>
+                <button data-cmd="prevComment" title="Previous Comment"><i data-lucide="chevron-left"></i><span>Previous</span></button>
+                <button data-cmd="nextComment" title="Next Comment"><i data-lucide="chevron-right"></i><span>Next</span></button>
+              </div>
+            </div>
+            <div class="group-label">Comments</div>
+          </div>
+          <div class="group">
+            <div class="group-body">
+              <button class="big toggle" data-cmd="trackChanges" title="Track Changes (Ctrl+Shift+E)"><i data-lucide="file-pen-line"></i><span>Track Changes</span></button>
+            </div>
+            <div class="group-label">Tracking</div>
+          </div>
+          <div class="group">
+            <div class="group-body">
+              <div class="stack">
+                <button data-cmd="acceptChange" title="Accept this change and move to the next"><i data-lucide="check"></i><span>Accept</span></button>
+                <button data-cmd="acceptAll" title="Accept All Changes"><i data-lucide="check-check"></i><span>Accept All</span></button>
+              </div>
+              <div class="stack">
+                <button data-cmd="rejectChange" title="Reject this change and move to the next"><i data-lucide="x"></i><span>Reject</span></button>
+                <button data-cmd="rejectAll" title="Reject All Changes"><i data-lucide="circle-x"></i><span>Reject All</span></button>
+              </div>
+              <div class="stack">
+                <button data-cmd="prevChange" title="Previous Change"><i data-lucide="arrow-left"></i><span>Previous</span></button>
+                <button data-cmd="nextChange" title="Next Change"><i data-lucide="arrow-right"></i><span>Next</span></button>
+              </div>
+            </div>
+            <div class="group-label">Changes</div>
+          </div>
+        </div>
         <!-- VIEW -->
         <div class="panel" data-panel="view">
           <div class="group">
@@ -232,6 +294,59 @@
             <div class="group-label">Cell</div>
           </div>
         </div>
+        <!-- PICTURE (contextual) -->
+        <div class="panel" data-panel="picture">
+          <div class="group">
+            <div class="group-body">
+              <button class="big" data-wrap="inline" title="In Line with Text"><i data-lucide="text"></i><span>In Line</span></button>
+              <button class="big" data-wrap="square" title="Square: text wraps around the picture"><i data-lucide="wrap-text"></i><span>Square</span></button>
+              <button class="big" data-wrap="topBottom" title="Top and Bottom"><i data-lucide="rows-2"></i><span>Top and Bottom</span></button>
+              <button class="big" data-wrap="behind" title="Behind Text"><i data-lucide="send-to-back"></i><span>Behind Text</span></button>
+              <button class="big" data-wrap="front" title="In Front of Text"><i data-lucide="bring-to-front"></i><span>In Front</span></button>
+            </div>
+            <div class="group-label">Wrap Text</div>
+          </div>
+          <div class="group">
+            <div class="group-body stack">
+              <button data-img-align="left" title="Position on the left"><i data-lucide="text-align-start"></i><span>Left</span></button>
+              <button data-img-align="center" title="Position in the center"><i data-lucide="text-align-center"></i><span>Center</span></button>
+              <button data-img-align="right" title="Position on the right"><i data-lucide="text-align-end"></i><span>Right</span></button>
+            </div>
+            <div class="group-label">Position</div>
+          </div>
+        </div>
+        <!-- HEADER & FOOTER (contextual) -->
+        <div class="panel" data-panel="hf">
+          <div class="group">
+            <div class="group-body">
+              <button class="big" data-cmd="pageNumber" title="Insert the page number"><i data-lucide="hash"></i><span>Page Number</span></button>
+              <button class="big" data-cmd="pageXofY" title="Insert Page X of Y"><i data-lucide="file-digit"></i><span>Page X of Y</span></button>
+              <button class="big" data-cmd="date" title="Insert today's date"><i data-lucide="calendar"></i><span>Date</span></button>
+              <button class="big" data-cmd="image" title="Insert Picture"><i data-lucide="image"></i><span>Pictures</span></button>
+            </div>
+            <div class="group-label">Insert</div>
+          </div>
+          <div class="group">
+            <div class="group-body stack">
+              <button data-cmd="gotoHeader"><i data-lucide="panel-top"></i><span>Go to Header</span></button>
+              <button data-cmd="gotoFooter"><i data-lucide="panel-bottom"></i><span>Go to Footer</span></button>
+            </div>
+            <div class="group-label">Navigation</div>
+          </div>
+          <div class="group">
+            <div class="group-body stack">
+              <button class="check" data-cmd="titlePage"><span class="box"></span><span>Different First Page</span></button>
+              <button class="check" data-cmd="evenOdd"><span class="box"></span><span>Different Odd &amp; Even Pages</span></button>
+            </div>
+            <div class="group-label">Options</div>
+          </div>
+          <div class="group">
+            <div class="group-body">
+              <button class="big" data-cmd="closeHF" title="Close Header and Footer (Esc)"><i data-lucide="x"></i><span>Close</span></button>
+            </div>
+            <div class="group-label">Close</div>
+          </div>
+        </div>
       </section>
 
       <!-- Document -->
@@ -244,6 +359,7 @@
       <footer class="statusbar">
         <span id="st-page">Page 1 of 1</span>
         <span id="st-words">0 words</span>
+        <span id="st-track" hidden>Track Changes: On</span>
         <span class="grow"></span>
         <button data-cmd="zoomOut" title="Zoom Out">−</button>
         <input type="range" id="zoom-range" min="25" max="300" step="5" value="100" title="Zoom" />

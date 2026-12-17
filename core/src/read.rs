@@ -867,7 +867,12 @@ impl Ctx {
                     let notes = if kind == "footnote" { &self.footnotes } else { &self.endnotes };
                     if let Some(blocks) = attr(&c, "id").and_then(|id| notes.get(id)) {
                         let content = if blocks.is_empty() { vec![json!({"type": "paragraph"})] } else { blocks.clone() };
-                        st.nodes.push(json!({"type": "footnote", "attrs": {"kind": kind, "content": content}}));
+                        let mut node = json!({"type": "footnote", "attrs": {"kind": kind, "content": content}});
+                        let keep: Vec<Value> = marks.iter().filter(|m| matches!(m["type"].as_str(), Some("insertion" | "deletion" | "comment"))).cloned().collect();
+                        if !keep.is_empty() {
+                            node["marks"] = json!(keep);
+                        }
+                        st.nodes.push(node);
                     }
                 }
                 "delText" if st.change.as_ref().is_some_and(|c| c["type"] == "deletion") => {
@@ -1137,7 +1142,7 @@ fn field_kind(instr: &str) -> Option<&'static str> {
 
 fn field_node(kind: &str, marks: &[Value]) -> Value {
     let mut n = json!({"type": "field", "attrs": {"kind": kind}});
-    let keep: Vec<Value> = marks.iter().filter(|m| !matches!(m["type"].as_str(), Some("link" | "comment"))).cloned().collect();
+    let keep: Vec<Value> = marks.iter().filter(|m| !matches!(m["type"].as_str(), Some("link"))).cloned().collect();
     if !keep.is_empty() {
         n["marks"] = json!(keep);
     }

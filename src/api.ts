@@ -145,3 +145,8 @@ export async function openUrl(url: string) {
   if (isDesktop) await invoke('open_url', { url })
   else window.open(url, '_blank', 'noopener')
 }
+
+/** The signed-in user's name, for comments and tracked changes. */
+export async function userName(): Promise<string | null> {
+  return isDesktop ? invoke<string | null>('user_name').catch(() => null) : null
+}

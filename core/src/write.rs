@@ -612,10 +612,7 @@ impl Writer {
             );
             return;
         };
-        let align = match a["align"].as_str() {
-            Some(al @ ("right" | "center")) => al,
-            _ => "left",
-        };
+        let align = a["align"].as_str().filter(|al| matches!(*al, "right" | "center")).unwrap_or("left");
         let behind = a["wrap"] == "behind";
         let _ = write!(
             self.body,

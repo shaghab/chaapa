@@ -1,0 +1,436 @@
+// Everything drawn around the text on each page: headers, footers, footnote
+// areas and the comments pane, plus the small editors used to change them.
+import { Editor, type AnyExtension } from '@tiptap/core'
+import { PAGE_GAP, NOTE_SEPARATOR, type PageInfo, type NoteSize } from './extensions'
+import { collectNotes, commentRanges, fields, refreshFields, renderBlocks, roman, type Comment } from './features'
+import type { PageSetup } from './api'
+
+export type Slot = 'header' | 'footer'
+export type SubKind = Slot | 'footnote' | 'endnote'
+
+export interface ChromeContext {
+  editor: Editor
+  paper: HTMLElement
+  page: () => PageSetup
+  /** Screen pixels per CSS pixel of the page. */
+  zoom: () => number
+  extensions: () => AnyExtension[]
+  /** A header, footer or note editor opened (or closed: null). */
+  onSubEditor: (sub: Editor | null, kind: SubKind | null) => void
+  author: () => { name: string; initials: string }
+}
+
+const px = (inches: number) => inches * 96
+const blank = (blocks: any[] | undefined) =>
+  !blocks?.length || JSON.stringify(blocks).match(/"text":"[^"]*\S|"type":"(image|field|textBox|table)"/) === null
+
+export function setupChrome(ctx: ChromeContext) {
+  const { editor, paper } = ctx
+  const layer = document.createElement('div')
+  layer.id = 'page-layer'
+  paper.appendChild(layer)
+  const pane = document.createElement('div')
+  pane.id = 'comments-pane'
+  paper.appendChild(pane)
+  const measurer = document.createElement('div')
+  measurer.className = 'ProseMirror note-measure'
+  document.body.appendChild(measurer)
+
+  let info: PageInfo = { pages: 1, notes: [[]] }
+  let lastSig = ''
+  let sub: { key: string; kind: SubKind; host: HTMLElement; editor: Editor; start: string; commit: (blocks: any[]) => void } | null = null
+
+  const attrs = () => editor.state.doc.attrs as { headers: any; footers: any; titlePage: boolean; evenOdd: boolean; comments: Record<string, Comment> | null }
+  const geometry = () => {
+    const p = ctx.page()
+    return { H: px(p.height), W: px(p.width), mt: px(p.marginTop), mb: px(p.marginBottom), ml: px(p.marginLeft), mr: px(p.marginRight) }
+  }
+  /** Which header or footer a page uses. */
+  const kindFor = (page: number) => {
+    const a = attrs()
+    if (page === 0 && a.titlePage) return 'first'
+    if (a.evenOdd && page % 2 === 1) return 'even'
+    return 'default'
+  }
+
+  fields.resolve = (kind, el) => {
+    if (kind === 'pages') return String(info.pages)
+    const host = el.closest<HTMLElement>('[data-page]')
+    if (host) return String(Number(host.dataset.page) + 1)
+    const r = el.getBoundingClientRect()
+    const y = (r.top - paper.getBoundingClientRect().top) / ctx.zoom()
+    return String(Math.min(info.pages, Math.max(1, Math.floor(y / (geometry().H + PAGE_GAP)) + 1)))
+  }
+
+  // ---------------------------------------------------------------- notes
+
+  const heights = new Map<string, number>()
+  function noteItem(kind: 'footnote' | 'endnote', n: number, content: any[], index: number) {
+    const item = document.createElement('div')
+    item.className = 'note'
+    item.dataset.kind = kind
+    item.dataset.index = String(index)
+    const num = document.createElement('span')
+    num.className = 'note-num'
+    num.textContent = kind === 'endnote' ? roman(n) : String(n)
+    const body = document.createElement('div')
+    body.className = 'note-body'
+    body.appendChild(renderBlocks(editor.schema, content))
+    item.append(num, body)
+    return item
+  }
+
+  /** Footnote references and the room each note's text needs. */
+  function measureNotes(): NoteSize[] {
+    const g = geometry()
+    const width = g.W - g.ml - g.mr
+    measurer.style.width = `${width}px`
+    return collectNotes(editor.state.doc, 'footnote').map(({ pos, node, n }) => {
+      const key = `${width}|${n}|${JSON.stringify(node.attrs.content)}`
+      let h = heights.get(key)
+      if (h === undefined) {
+        measurer.replaceChildren(noteItem('footnote', n, node.attrs.content, n - 1))
+        h = measurer.firstElementChild!.getBoundingClientRect().height
+        heights.set(key, h)
+        if (heights.size > 2000) heights.clear()
+      }
+      return { pos, height: h }
+    })
+  }
+
+  // ---------------------------------------------------------------- drawing
+
+  function render(next?: PageInfo) {
+    if (next) info = next
+    const a = attrs()
+    const g = geometry()
+    const footnotes = collectNotes(editor.state.doc, 'footnote')
+    const sig = JSON.stringify([info, a.headers, a.footers, a.titlePage, a.evenOdd, g, footnotes.map((f) => f.node.attrs.content)])
+    refreshFields(editor.view.dom)
+    if (sig === lastSig) return
+    lastSig = sig
+    const byPos = new Map(footnotes.map((f) => [f.pos, f]))
+    const out: HTMLElement[] = []
+    for (let i = 0; i < info.pages; i++) {
+      const pageTop = `${i} * (var(--page-h) + var(--gap))`
+      for (const slot of ['header', 'footer'] as Slot[]) {
+        const key = `${slot}:${i}`
+        let el: HTMLElement
+        if (sub?.key === key) el = sub.host
+        else {
+          el = document.createElement('div')
+          const part = (slot === 'header' ? a.headers : a.footers)?.[kindFor(i)]
+          el.appendChild(renderBlocks(editor.schema, part?.content))
+        }
+        el.className = `hf ${slot} ProseMirror${sub?.key === key ? ' editing' : ''}`
+        el.dataset.page = String(i)
+        el.dataset.slot = slot
+        el.dataset.label = `${kindFor(i) === 'first' ? 'First Page ' : kindFor(i) === 'even' ? 'Even Page ' : a.evenOdd ? 'Odd Page ' : ''}${slot === 'header' ? 'Header' : 'Footer'}`
+        el.style.left = `${g.ml}px`
+        el.style.right = `${g.mr}px`
+        el.style.top = slot === 'header' ? `calc(${pageTop} + 0.5in)` : `calc(${pageTop} + var(--page-h) - 0.5in)`
+        refreshFields(el)
+        out.push(el)
+      }
+      const notes = (info.notes[i] ?? []).map((p) => byPos.get(p)).filter((f) => !!f)
+      if (notes.length) {
+        const box = document.createElement('div')
+        box.className = 'page-notes ProseMirror'
+        box.style.left = `${g.ml}px`
+        box.style.right = `${g.mr}px`
+        box.style.top = `calc(${pageTop} + var(--page-h) - ${g.mb}px)`
+        box.style.setProperty('--sep', `${NOTE_SEPARATOR}px`)
+        for (const f of notes) {
+          const key = `footnote:${f.n - 1}`
+          if (sub?.key === key) box.appendChild(sub.host.closest('.note') ?? sub.host)
+          else box.appendChild(noteItem('footnote', f.n, f.node.attrs.content, f.n - 1))
+        }
+        out.push(box)
+      }
+    }
+    layer.replaceChildren(...out)
+    renderComments()
+  }
+
+  // ---------------------------------------------------------------- small editors
+
+  function open(kind: SubKind, key: string, host: HTMLElement, blocks: any[] | undefined, commit: (blocks: any[]) => void) {
+    close()
+    host.replaceChildren()
+    const e = new Editor({
+      element: host,
+      extensions: ctx.extensions(),
+      content: { type: 'doc', content: blocks?.length ? blocks : [{ type: 'paragraph' }] },
+      editorProps: { attributes: { 'aria-label': kind } },
+    })
+    sub = { key, kind, host, editor: e, start: JSON.stringify(e.getJSON().content), commit }
+    host.classList.add('editing')
+    // The editor makes its own .ProseMirror inside the host; the host only frames it.
+    host.classList.remove('ProseMirror')
+    paper.classList.toggle('hf-editing', kind === 'header' || kind === 'footer')
+    // Focus now, not on the next frame, so the first key typed lands here.
+    e.commands.setTextSelection(e.state.doc.content.size - 1)
+    e.view.focus()
+    e.on('update', () => refreshFields(host))
+    refreshFields(host)
+    ctx.onSubEditor(e, kind)
+  }
+
+  /** Closes the open header/footer/note editor, saving what was typed. */
+  function close() {
+    if (!sub) return
+    const s = sub
+    sub = null
+    const blocks = s.editor.getJSON().content ?? []
+    s.editor.destroy()
+    paper.classList.remove('hf-editing')
+    lastSig = ''
+    // Opening and closing without a change leaves the document as it was.
+    if (JSON.stringify(blocks) !== s.start) s.commit(blocks)
+    ctx.onSubEditor(null, null)
+    render()
+  }
+
+  function editHeaderFooter(slot: Slot, page: number) {
+    page = Math.max(0, Math.min(page, info.pages - 1))
+    render()
+    const host = layer.querySelector<HTMLElement>(`.hf.${slot}[data-page="${page}"]`)
+    if (!host) return
+    const kind = kindFor(page)
+    const key = slot === 'header' ? 'headers' : 'footers'
+    const part = attrs()[key]?.[kind]
+    open(slot, `${slot}:${page}`, host, part?.content, (blocks) => {
+      const map = { ...(attrs()[key] ?? {}) }
+      if (blank(blocks)) delete map[kind]
+      else map[kind] = { type: 'doc', content: blocks }
+      const value = Object.keys(map).length ? map : null
+      if (JSON.stringify(value) !== JSON.stringify(attrs()[key])) editor.view.dispatch(editor.state.tr.setDocAttribute(key, value))
+    })
+    host.scrollIntoView({ block: 'nearest' })
+  }
+
+  function editNote(kind: 'footnote' | 'endnote', index: number) {
+    const list = collectNotes(editor.state.doc, kind)
+    const note = list[index]
+    if (!note) return
+    render()
+    const root = kind === 'footnote' ? layer : editor.view.dom
+    const item = root.querySelector<HTMLElement>(`.note[data-kind="${kind}"][data-index="${index}"]`)
+    const host = item?.querySelector<HTMLElement>('.note-body')
+    if (!host) return
+    open(kind, `${kind}:${index}`, host, note.node.attrs.content, (blocks) => {
+      const now = collectNotes(editor.state.doc, kind)[index]
+      if (!now || JSON.stringify(now.node.attrs.content) === JSON.stringify(blocks)) return
+      editor.view.dispatch(editor.state.tr.setNodeMarkup(now.pos, undefined, { ...now.node.attrs, content: blocks }))
+    })
+    host.scrollIntoView({ block: 'nearest' })
+  }
+
+  /** Inserts a footnote or endnote at the caret and opens its text. */
+  function insertNote(kind: 'footnote' | 'endnote') {
+    close()
+    const at = editor.state.selection.to
+    editor.chain().focus().setTextSelection(at).insertContent({ type: 'footnote', attrs: { kind, content: [{ type: 'paragraph' }] } }).run()
+    const index = collectNotes(editor.state.doc, kind).findIndex((n) => n.pos === at)
+    // Wait for the page layout to make room for the note.
+    const go = () => editNote(kind, Math.max(0, index))
+    window.addEventListener('chaapa:layouted', go, { once: true })
+    setTimeout(() => {
+      window.removeEventListener('chaapa:layouted', go)
+      if (!sub) go()
+    }, 300)
+  }
+
+  layer.addEventListener('dblclick', (e) => {
+    const t = e.target as HTMLElement
+    const hf = t.closest<HTMLElement>('.hf')
+    if (hf && !hf.classList.contains('editing')) return editHeaderFooter(hf.dataset.slot as Slot, Number(hf.dataset.page))
+    const note = t.closest<HTMLElement>('.note')
+    if (note && !note.classList.contains('editing')) editNote('footnote', Number(note.dataset.index))
+  })
+  editor.view.dom.addEventListener('dblclick', (e) => {
+    const note = (e.target as HTMLElement).closest<HTMLElement>('.endnotes .note')
+    if (note) editNote('endnote', Number(note.dataset.index))
+  })
+  // Clicking anywhere else in the document closes the small editor.
+  document.addEventListener('mousedown', (e) => {
+    if (!sub) return
+    const t = e.target as HTMLElement
+    if (sub.host.contains(t) || t.closest('.ribbon, .tabs, .menu, .titlebar, #findbar, .dialog, .statusbar')) return
+    close()
+  })
+
+  // ---------------------------------------------------------------- comments
+
+  const cards = new Map<string, HTMLElement>()
+  let commentTimer = 0
+
+  function setComment(id: string, c: Comment | null) {
+    const all = { ...(attrs().comments ?? {}) }
+    if (c) all[id] = c
+    else delete all[id]
+    return editor.state.tr.setDocAttribute('comments', Object.keys(all).length ? all : null)
+  }
+
+  function renderComments() {
+    const comments = attrs().comments ?? {}
+    const ranges = commentRanges(editor.state.doc)
+    const ids = Object.keys(comments).filter((id) => ranges.has(id)).sort((a, b) => ranges.get(a)!.from - ranges.get(b)!.from)
+    paper.closest('#zoom-box')?.classList.toggle('has-comments', ids.length > 0)
+    for (const [id, card] of cards) if (!ids.includes(id)) (card.remove(), cards.delete(id))
+    const z = ctx.zoom()
+    const top0 = paper.getBoundingClientRect().top
+    const { from, to } = editor.state.selection
+    let floor = 0
+    for (const id of ids) {
+      const c = comments[id]
+      const r = ranges.get(id)!
+      let card = cards.get(id)
+      if (!card) {
+        card = makeCard(id)
+        cards.set(id, card)
+        pane.appendChild(card)
+      }
+      const ta = card.querySelector('textarea')!
+      if (document.activeElement !== ta && ta.value !== c.text) ta.value = c.text
+      fit(ta)
+      card.querySelector('.c-author')!.textContent = c.author || 'Author'
+      card.querySelector('.c-date')!.textContent = c.date ? new Date(c.date).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : ''
+      card.querySelector('.c-avatar')!.textContent = (c.initials || initials(c.author || 'A')).slice(0, 2).toUpperCase()
+      let y = 0
+      try {
+        y = (editor.view.coordsAtPos(r.from).top - top0) / z
+      } catch {
+        /* not drawn yet */
+      }
+      const top = Math.max(y - 6, floor)
+      card.style.top = `${top}px`
+      floor = top + card.offsetHeight + 8
+      card.classList.toggle('active', from <= r.to && to >= r.from)
+    }
+  }
+
+  function makeCard(id: string) {
+    const card = document.createElement('div')
+    card.className = 'comment-card'
+    card.dataset.id = id
+    card.innerHTML = `<div class="c-head"><span class="c-avatar"></span><div><div class="c-author"></div><div class="c-date"></div></div><button class="c-delete" title="Delete comment">×</button></div><textarea rows="1" placeholder="Add a comment..."></textarea>`
+    const ta = card.querySelector('textarea')!
+    const save = () => {
+      const c = attrs().comments?.[id]
+      if (c && c.text !== ta.value) editor.view.dispatch(setComment(id, { ...c, text: ta.value }))
+    }
+    ta.addEventListener('input', () => {
+      fit(ta)
+      clearTimeout(commentTimer)
+      commentTimer = window.setTimeout(save, 400)
+    })
+    ta.addEventListener('blur', () => (clearTimeout(commentTimer), save()))
+    ta.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') (ta.blur(), editor.commands.focus())
+    })
+    card.addEventListener('mousedown', (e) => {
+      if ((e.target as HTMLElement).closest('.c-delete')) {
+        e.preventDefault()
+        deleteComment(id)
+        return
+      }
+      const r = commentRanges(editor.state.doc).get(id)
+      if (r && e.target !== ta) {
+        e.preventDefault()
+        editor.chain().focus().setTextSelection(r).run()
+      }
+    })
+    return card
+  }
+
+  function fit(ta: HTMLTextAreaElement) {
+    ta.style.height = 'auto'
+    ta.style.height = `${ta.scrollHeight}px`
+  }
+
+  function newComment() {
+    close()
+    let { from, to, empty } = editor.state.selection
+    if (empty) {
+      // Comment on the word at the caret.
+      const $p = editor.state.doc.resolve(from)
+      // One character per position, so offsets line up (notes and pictures count as one).
+      const text = $p.parent.textBetween(0, $p.parent.content.size, undefined, '\ufffc')
+      let s = $p.parentOffset
+      let e = s
+      while (s > 0 && /\w/.test(text[s - 1])) s--
+      while (e < text.length && /\w/.test(text[e])) e++
+      if (e === s) return false
+      from = $p.start() + s
+      to = $p.start() + e
+    }
+    const id = `c${Date.now().toString(36)}`
+    const me = ctx.author()
+    const tr = setComment(id, { author: me.name, initials: me.initials, date: new Date().toISOString().replace(/\.\d+Z$/, 'Z'), text: '' })
+    tr.addMark(from, to, editor.schema.marks.comment.create({ id }))
+    editor.view.dispatch(tr)
+    render()
+    requestAnimationFrame(() => cards.get(id)?.querySelector('textarea')?.focus())
+    return true
+  }
+
+  function deleteComment(id?: string) {
+    id ??= activeComment() ?? undefined
+    if (!id) return false
+    const tr = setComment(id, null)
+    tr.removeMark(0, tr.doc.content.size, editor.schema.marks.comment.create({ id }))
+    editor.view.dispatch(tr)
+    return true
+  }
+
+  function activeComment(): string | null {
+    const focused = (document.activeElement as HTMLElement | null)?.closest<HTMLElement>('.comment-card')
+    if (focused) return focused.dataset.id!
+    const { from, to } = editor.state.selection
+    for (const [id, r] of commentRanges(editor.state.doc)) if (from <= r.to && to >= r.from && attrs().comments?.[id]) return id
+    return null
+  }
+
+  function gotoComment(dir: 1 | -1) {
+    const ranges = [...commentRanges(editor.state.doc).values()].sort((a, b) => a.from - b.from)
+    if (!ranges.length) return
+    const at = editor.state.selection.from
+    const next = dir > 0 ? ranges.find((r) => r.from > at) ?? ranges[0] : [...ranges].reverse().find((r) => r.from < at) ?? ranges[ranges.length - 1]
+    editor.chain().focus().setTextSelection(next).scrollIntoView().run()
+  }
+
+  let paneFrame = 0
+  editor.on('transaction', () => {
+    if (!paneFrame) paneFrame = requestAnimationFrame(() => ((paneFrame = 0), renderComments()))
+  })
+
+  return {
+    render,
+    measureNotes,
+    close,
+    editHeaderFooter,
+    editNote,
+    insertNote,
+    newComment,
+    deleteComment,
+    gotoComment,
+    current: () => sub,
+    pageOfSelection: () => {
+      try {
+        return Number(fields.resolve('page', (editor.view.domAtPos(editor.state.selection.from).node as HTMLElement).parentElement ?? editor.view.dom)) - 1
+      } catch {
+        return 0
+      }
+    },
+  }
+}
+
+export const initials = (name: string) =>
+  name
+    .split(/[\s._-]+/)
+    .filter(Boolean)
+    .map((w) => w[0])
+    .join('')
+    .slice(0, 2)
+    .toUpperCase() || 'A'

@@ -14,10 +14,13 @@ Windows WebView2 runtime, so the app is small (about 10 MB) and starts fast.
 | **Font** | Font family, size, grow/shrink, **bold**, *italic*, underline, strikethrough, subscript, superscript, font colour, highlight, clear formatting |
 | **Paragraph** | Bullets, numbering, nested lists (Tab / Shift+Tab), indent, align left/center/right/justify, line spacing, space before/after |
 | **Styles** | Normal, Heading 1–4 (Heading 5–6 are read from files too; Title opens as Heading 1) |
-| **Insert** | Tables (grid picker), pictures (button, paste, or drag and drop), links, page breaks, horizontal lines, today's date |
+| **Insert** | Tables (grid picker), pictures (button, paste, or drag and drop), links, page breaks, horizontal lines, today's date, text boxes, comments |
+| **Header & Footer** | Double-click the top or bottom of a page (or Insert → Header / Footer / Page Number): page numbers, "Page X of Y", pictures, Different First Page, Different Odd & Even Pages |
+| **Review** | Footnotes and endnotes, comments in a pane beside the page, Track Changes (insertions and deletions, with author and time), Accept / Reject one or all, Previous / Next |
+| **Picture** | Wrap Text: In Line, Square, Top and Bottom, Behind, In Front; position left / center / right. EMF and WMF pictures are shown and saved back unchanged |
 | **Table** | Insert/delete rows and columns, merge and split cells, header row, cell shading, column resize |
 | **Layout** | Margins (Normal/Narrow/Moderate/Wide), Portrait/Landscape, Letter/A4/Legal/A5/Executive |
-| **View** | Print Layout with real page breaks, zoom (Ctrl+wheel, slider), page width |
+| **View** | Print Layout with real pages: long paragraphs and tables continue on the next page, with widow/orphan control and room for footnotes; zoom (Ctrl+wheel, slider), page width |
 | **Editing** | Undo/redo, Find & Replace (match case), spell check, word count, "Page X of Y" |
 
 ### Keyboard shortcuts (same as Word)
@@ -27,7 +30,9 @@ Windows WebView2 runtime, so the app is small (about 10 MB) and starts fast.
 `Ctrl+Shift+=` superscript · `Ctrl+] / Ctrl+[` font size · `Ctrl+L / E / R / J` align ·
 `Ctrl+1 / 2 / 5` line spacing · `Ctrl+Alt+1..4` headings · `Ctrl+Shift+N` Normal ·
 `Ctrl+Space` clear formatting · `Ctrl+K` link · `Ctrl+Enter` page break ·
-`Ctrl+F` find · `Ctrl+H` replace · `Ctrl+Click` open a link
+`Ctrl+F` find · `Ctrl+H` replace · `Ctrl+Click` open a link ·
+`Ctrl+Alt+M` comment · `Ctrl+Alt+F` footnote · `Ctrl+Alt+D` endnote ·
+`Ctrl+Shift+E` Track Changes · `Esc` leave a header, footer or note
 
 ### What .docx content is kept
 
@@ -35,14 +40,28 @@ Read and written: paragraphs, headings, Title, fonts (including theme fonts),
 sizes, colours, highlight and shading, bold/italic/underline/strike,
 sub/superscript, alignment, line spacing, paragraph spacing, indents,
 bullet and numbered lists (nested, with start numbers), tables (merged cells,
-column widths, cell shading), inline pictures (PNG/JPEG/GIF/BMP; WebP/SVG are
-converted to PNG on save), hyperlinks, page and line breaks, tabs, page size,
-orientation and margins.
+column widths, cell shading), pictures (PNG/JPEG/GIF/BMP; WebP/SVG are
+converted to PNG on save; EMF/WMF are kept as they are), wrapped pictures,
+hyperlinks, page and line breaks, tabs, page size, orientation and margins,
+headers and footers (default, first page, even pages) with page-number fields,
+footnotes, endnotes, comments, tracked insertions and deletions, and text boxes.
 
-Not supported yet: headers and footers, footnotes, comments, tracked changes,
-text boxes, floating (wrapped) pictures, columns, EMF/WMF pictures. Their text
-is skipped and the rest of the document opens normally. Because of this, **saving
-a file that used those features drops them**.
+Known limits:
+
+- A text box opens in line with the text, at its own width; its position on the
+  page is not kept. Pictures wrapped "Behind" or "In Front of" text are laid out
+  like "Square". A wrapped picture keeps left/center/right placement, not an
+  exact offset.
+- Only one page setup per document (the last section's): files with several
+  sections, or with columns, open as one section and one column.
+- Track Changes records typed and deleted text. Formatting changes, and
+  paragraphs split or joined while tracking, are not recorded as changes.
+  Comment replies and resolved state are not kept.
+- Pages are laid out by the web view, not by Word. Chaapa uses each font's own
+  line height and turns off kerning and ligatures as Word does by default, so
+  pages usually break where Word breaks them. A long line can still wrap one word
+  earlier or later, which can move a page break by a line. A table row taller
+  than a page is not split.
 
 ## Project layout
 
