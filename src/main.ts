@@ -1,18 +1,23 @@
 import './style.css'
 import { Editor } from '@tiptap/core'
 import { EditorState, TextSelection } from '@tiptap/pm/state'
+import type { AnyExtension } from '@tiptap/core'
 import StarterKit from '@tiptap/starter-kit'
 import { TextStyle, Color, FontFamily, FontSize } from '@tiptap/extension-text-style'
 import Highlight from '@tiptap/extension-highlight'
 import TextAlign from '@tiptap/extension-text-align'
 import Subscript from '@tiptap/extension-subscript'
 import Superscript from '@tiptap/extension-superscript'
-import Image from '@tiptap/extension-image'
 import { Table, TableRow, TableHeader } from '@tiptap/extension-table'
 import { createIcons, icons } from './icons'
 import * as api from './api'
 import type { PageSetup } from './api'
 import { ParagraphFormat, PageBreak, ShadedTableCell, Search, searchKey, createPagination, PAGE_GAP, type SearchState } from './extensions'
+import {
+  WordDocument, Field, Footnote, CommentMark, Insertion, Deletion, TrackChanges, TextBox, WordImage, Endnotes, LineMetrics,
+  review, resolveChanges, collectChanges, lineFactor, clearLineFactors, refreshFields,
+} from './features'
+import { setupChrome, initials, type SubKind } from './chrome'
 
 // ================================================================ state
 
@@ -48,48 +53,62 @@ const zoomBox = $('#zoom-box')
 
 // ================================================================ editor
 
+/** Everything that can be in a document's text: shared by the body and by header, footer and note editors. */
+const contentExtensions = (): AnyExtension[] => [
+  StarterKit.configure({
+    document: false,
+    code: false,
+    codeBlock: false,
+    blockquote: false,
+    heading: { levels: [1, 2, 3, 4, 5, 6] },
+    link: { openOnClick: false, autolink: true, defaultProtocol: 'https' },
+  }),
+  WordDocument,
+  TextStyle,
+  Color,
+  FontFamily,
+  FontSize,
+  Highlight.configure({ multicolor: true }),
+  TextAlign.configure({ types: ['heading', 'paragraph'], alignments: ['left', 'center', 'right', 'justify'] }),
+  Subscript,
+  Superscript,
+  WordImage.configure({
+    inline: true,
+    allowBase64: true,
+    resize: { enabled: true, directions: ['top-left', 'top-right', 'bottom-left', 'bottom-right'], minWidth: 16, minHeight: 16, alwaysPreserveAspectRatio: true },
+  }),
+  Table.configure({ resizable: true, cellMinWidth: 24 }),
+  TableRow,
+  TableHeader,
+  ShadedTableCell,
+  ParagraphFormat,
+  PageBreak,
+  Field,
+  Footnote,
+  CommentMark,
+  Insertion,
+  Deletion,
+  TextBox,
+  LineMetrics,
+]
+
 const pagination = createPagination(
   () => ({ height: px(app.page.height), marginTop: px(app.page.marginTop), marginBottom: px(app.page.marginBottom) }),
-  () => paper.getBoundingClientRect().width / px(app.page.width) || 1,
-  ({ pages }) => {
-    app.pages = pages
-    paper.style.minHeight = `${pages * px(app.page.height) + (pages - 1) * PAGE_GAP}px`
+  () => zoomScale(),
+  () => chrome?.measureNotes() ?? [],
+  (info) => {
+    app.pages = info.pages
+    paper.style.setProperty('--pages', String(info.pages))
+    chrome?.render(info)
+    window.dispatchEvent(new Event('chaapa:layouted'))
     scheduleUI()
   },
 )
+const zoomScale = () => paper.getBoundingClientRect().width / px(app.page.width) || 1
 
 const editor = new Editor({
   element: $('#editor'),
-  extensions: [
-    StarterKit.configure({
-      code: false,
-      codeBlock: false,
-      blockquote: false,
-      heading: { levels: [1, 2, 3, 4, 5, 6] },
-      link: { openOnClick: false, autolink: true, defaultProtocol: 'https' },
-    }),
-    TextStyle,
-    Color,
-    FontFamily,
-    FontSize,
-    Highlight.configure({ multicolor: true }),
-    TextAlign.configure({ types: ['heading', 'paragraph'], alignments: ['left', 'center', 'right', 'justify'] }),
-    Subscript,
-    Superscript,
-    Image.configure({
-      inline: true,
-      allowBase64: true,
-      resize: { enabled: true, directions: ['top-left', 'top-right', 'bottom-left', 'bottom-right'], minWidth: 16, minHeight: 16, alwaysPreserveAspectRatio: true },
-    }),
-    Table.configure({ resizable: true, cellMinWidth: 24 }),
-    TableRow,
-    TableHeader,
-    ShadedTableCell,
-    ParagraphFormat,
-    PageBreak,
-    Search,
-    pagination,
-  ],
+  extensions: [...contentExtensions(), Search, TrackChanges, Endnotes, pagination],
   content: '<p></p>',
   autofocus: 'start',
   editorProps: {
@@ -104,9 +123,44 @@ const editor = new Editor({
       }
       return false
     },
+    handleDoubleClickOn: (_view, pos, node) => {
+      if (node.type.name !== 'footnote') return false
+      const kind = node.attrs.kind as 'footnote' | 'endnote'
+      let index = -1
+      editor.state.doc.descendants((n, p) => {
+        if (n.type.name === 'footnote' && n.attrs.kind === kind && p <= pos) index++
+      })
+      chrome.editNote(kind, Math.max(0, index))
+      return true
+    },
   },
   onUpdate: () => markDirty(),
   onTransaction: () => scheduleUI(),
+})
+
+/** The editor the ribbon acts on: the body, or an open header, footer or note. */
+let subEditor: Editor | null = null
+let subKind: SubKind | null = null
+const ed = () => subEditor ?? editor
+
+const me = { name: 'Author', initials: 'A' }
+const chrome = setupChrome({
+  editor,
+  paper,
+  page: () => app.page,
+  zoom: zoomScale,
+  extensions: contentExtensions,
+  author: () => me,
+  onSubEditor: (sub, kind) => {
+    subEditor?.off('transaction', scheduleUI)
+    subEditor?.off('update', markDirty)
+    subEditor = sub
+    subKind = kind
+    sub?.on('transaction', scheduleUI)
+    // Typing in a header, footer or note is an edit to the document.
+    sub?.on('update', markDirty)
+    scheduleUI()
+  },
 })
 
 function insertImageFiles(files?: FileList | null) {
@@ -125,7 +179,7 @@ async function insertImage(src: string) {
     attrs.width = Math.round(w)
     attrs.height = Math.round((size.h * w) / size.w)
   }
-  editor.chain().focus().insertContent({ type: 'image', attrs }).run()
+  ed().chain().focus().insertContent({ type: 'image', attrs }).run()
 }
 
 function imageSize(src: string): Promise<{ w: number; h: number }> {
@@ -139,8 +193,19 @@ function imageSize(src: string): Promise<{ w: number; h: number }> {
 
 /** Replace the whole document; also resets undo history. */
 function loadDocument(doc: any) {
-  editor.commands.setContent(doc, { emitUpdate: false })
-  const state = EditorState.create({ doc: editor.state.doc, plugins: editor.state.plugins })
+  chrome.close()
+  review.tracking = false
+  // Build the node directly: setContent would drop the document's own attributes
+  // (headers, footers, comments).
+  let node
+  try {
+    node = editor.schema.nodeFromJSON(doc)
+    node.check()
+  } catch {
+    editor.commands.setContent(doc, { emitUpdate: false })
+    node = editor.state.doc
+  }
+  const state = EditorState.create({ doc: node, plugins: editor.state.plugins })
   editor.view.updateState(state)
   editor.commands.setTextSelection(1)
   workspace.scrollTop = 0
@@ -195,7 +260,7 @@ async function openDocument(path?: string) {
     app.name = opened.name
     app.page = { ...DEFAULT_PAGE, ...opened.page }
     applyPage()
-    loadDocument(opened.doc)
+    loadDocument(await renderMetafiles(opened.doc))
     app.dirty = false
     updateTitle()
   } catch (e) {
@@ -208,6 +273,8 @@ async function openDocument(path?: string) {
 async function saveDocument(saveAs: boolean): Promise<boolean> {
   try {
     showBusy(true)
+    // An open header, footer or note editor holds edits the document doesn't have yet.
+    chrome.flush()
     // Snapshot first: the user can keep typing while images convert and the file is written.
     const revision = app.revision
     const json = editor.getJSON()
@@ -234,9 +301,15 @@ const showBusy = (on: boolean) => document.body.style.setProperty('cursor', on ?
 
 /** Word can't read WebP/SVG/remote images: convert them to embedded PNGs. */
 async function normalizeImages(node: any): Promise<any> {
+  if (Array.isArray(node)) {
+    const kids = await Promise.all(node.map(normalizeImages))
+    return kids.filter((k) => k !== null)
+  }
+  if (!node || typeof node !== 'object') return node
   if (node.type === 'image') {
     const src: string = node.attrs?.src || ''
-    if (/^data:image\/(png|jpe?g|gif|bmp);base64,/i.test(src)) return node
+    // EMF/WMF pictures are saved from their original bytes.
+    if (node.attrs?.original || /^data:image\/(png|jpe?g|gif|bmp);base64,/i.test(src)) return node
     try {
       const png = await toPng(src)
       return { ...node, attrs: { ...node.attrs, src: png } }
@@ -244,11 +317,46 @@ async function normalizeImages(node: any): Promise<any> {
       return null
     }
   }
-  if (Array.isArray(node.content)) {
-    const kids = await Promise.all(node.content.map(normalizeImages))
-    return { ...node, content: kids.filter(Boolean) }
+  // Walk everything: headers, footers and notes hold pictures too.
+  const out: any = {}
+  for (const [k, v] of Object.entries(node)) out[k] = v && typeof v === 'object' ? await normalizeImages(v) : v
+  return out
+}
+
+/** Draws EMF/WMF pictures (which browsers can't show) as SVG. */
+async function renderMetafiles(doc: any): Promise<any> {
+  const found: any[] = []
+  const walk = (n: any) => {
+    if (!n || typeof n !== 'object') return
+    if (Array.isArray(n)) return n.forEach(walk)
+    if (n.type === 'image' && /^(emf|emz|wmf|wmz)$/.test(n.attrs?.originalType ?? '') && n.attrs?.original) found.push(n)
+    Object.values(n).forEach(walk)
   }
-  return node
+  walk(doc)
+  for (const img of found) {
+    try {
+      img.attrs.src = await metafileToSvg(img.attrs.original, img.attrs.originalType, img.attrs.width || 200, img.attrs.height || 150)
+    } catch (e) {
+      console.warn('Could not draw metafile', e)
+    }
+  }
+  return doc
+}
+
+async function metafileToSvg(b64: string, type: string, w: number, h: number): Promise<string> {
+  let bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0))
+  if (type.endsWith('z')) {
+    const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'))
+    bytes = new Uint8Array(await new Response(stream).arrayBuffer())
+  }
+  const lib: any = type.startsWith('e') ? await import('rtf.js/dist/EMFJS.bundle.min.js') : await import('rtf.js/dist/WMFJS.bundle.min.js')
+  const mod = lib.default ?? lib
+  mod.loggingEnabled?.(false)
+  const Renderer = mod.Renderer
+  const svg: SVGElement = new Renderer(bytes.buffer).render({ width: `${w}px`, height: `${h}px`, wExt: w, hExt: h, xExt: w, yExt: h, mapMode: 8 })
+  svg.setAttribute('xmlns', 'http://www.w3.org/2000/svg')
+  const text = new XMLSerializer().serializeToString(svg)
+  return `data:image/svg+xml;base64,${btoa(unescape(encodeURIComponent(text)))}`
 }
 
 function toPng(src: string): Promise<string> {
@@ -281,7 +389,8 @@ function applyPage() {
   root.setProperty('--m-right', `${p.marginRight}in`)
   root.setProperty('--m-bottom', `${p.marginBottom}in`)
   root.setProperty('--m-left', `${p.marginLeft}in`)
-  $('#page-style').textContent = `@page { size: ${p.width}in ${p.height}in; margin: ${p.marginTop}in ${p.marginRight}in ${p.marginBottom}in ${p.marginLeft}in; }`
+  root.setProperty('--page-h', `${p.height}in`)
+  $('#page-style').textContent = `@page { size: ${p.width}in ${p.height}in; margin: 0; }`
   relayout()
 }
 
@@ -315,7 +424,7 @@ window.addEventListener('resize', relayout)
 
 // Clicking the grey area or page margins puts the caret in the document.
 workspace.addEventListener('mousedown', (e) => {
-  if (e.target === workspace || e.target === zoomBox || e.target === paper) {
+  if (e.target === workspace || e.target === zoomBox || e.target === paper || (e.target as HTMLElement).id === 'page-layer') {
     e.preventDefault()
     const below = e.target === paper ? e.clientY > paper.getBoundingClientRect().top + 40 : true
     editor.commands.focus(below ? 'end' : 'start')
@@ -325,7 +434,7 @@ workspace.addEventListener('mousedown', (e) => {
 // ================================================================ text formatting helpers
 
 function currentBlock() {
-  const { $from } = editor.state.selection
+  const { $from } = ed().state.selection
   for (let d = $from.depth; d > 0; d--) {
     const n = $from.node(d)
     if (n.type.name === 'paragraph' || n.type.name === 'heading') return n
@@ -334,21 +443,21 @@ function currentBlock() {
 }
 
 function currentFontSize(): number {
-  const s = editor.getAttributes('textStyle').fontSize as string | undefined
+  const s = ed().getAttributes('textStyle').fontSize as string | undefined
   if (s) return s.endsWith('px') ? parseFloat(s) * 0.75 : parseFloat(s)
   const b = currentBlock()
   return b?.type.name === 'heading' ? HEADING_SIZES[b.attrs.level] ?? 11 : 11
 }
 
 function currentFont(): string {
-  const f = editor.getAttributes('textStyle').fontFamily as string | undefined
+  const f = ed().getAttributes('textStyle').fontFamily as string | undefined
   if (f) return f.split(',')[0].replace(/["']/g, '').trim()
   return currentBlock()?.type.name === 'heading' ? 'Calibri Light' : DEFAULT_FONT
 }
 
 function setFontSize(pt: number) {
   if (!pt || pt < 1 || pt > 1638) return
-  editor.chain().focus().setFontSize(`${pt}pt`).run()
+  ed().chain().focus().setFontSize(`${pt}pt`).run()
 }
 
 function stepFont(dir: 1 | -1) {
@@ -358,19 +467,19 @@ function stepFont(dir: 1 | -1) {
 }
 
 function setStyle(style: string) {
-  const c = editor.chain().focus()
+  const c = ed().chain().focus()
   if (style === 'p') c.setParagraph().run()
   else c.setHeading({ level: Number(style.slice(1)) as 1 | 2 | 3 | 4 | 5 | 6 }).run()
 }
 
 function clearFormatting() {
-  const c = editor.chain().focus().unsetAllMarks()
+  const c = ed().chain().focus().unsetAllMarks()
   if (currentBlock()?.type.name === 'heading') c.setParagraph()
   c.unsetTextAlign().setLineSpacing(null).setParagraphSpacing(null, null).run()
 }
 
 function setAlign(a: 'left' | 'center' | 'right' | 'justify') {
-  editor.chain().focus().setTextAlign(a).run()
+  ed().chain().focus().setTextAlign(a).run()
 }
 
 // ================================================================ commands
@@ -381,18 +490,18 @@ const commands: Record<string, () => unknown> = {
   save: () => saveDocument(false),
   saveAs: () => saveDocument(true),
   print: () => window.print(),
-  undo: () => editor.chain().focus().undo().run(),
-  redo: () => editor.chain().focus().redo().run(),
+  undo: () => ed().chain().focus().undo().run(),
+  redo: () => ed().chain().focus().redo().run(),
   cut: () => {
-    editor.commands.focus()
+    ed().commands.focus()
     document.execCommand('cut')
   },
   copy: () => {
-    editor.commands.focus()
+    ed().commands.focus()
     document.execCommand('copy')
   },
   paste: async () => {
-    editor.commands.focus()
+    ed().commands.focus()
     try {
       const items = await navigator.clipboard.read()
       for (const item of items) {
@@ -401,60 +510,145 @@ const commands: Record<string, () => unknown> = {
         if (item.types.includes('text/html')) return editor.commands.insertContent(await (await item.getType('text/html')).text())
         if (item.types.includes('text/plain')) {
           const text = await (await item.getType('text/plain')).text()
-          return editor.commands.command(({ tr }) => (tr.insertText(text), true))
+          return ed().commands.command(({ tr }) => (tr.insertText(text), true))
         }
       }
     } catch {
       await api.showError('Paste from the ribbon is blocked here. Use Ctrl+V instead.')
     }
   },
-  bold: () => editor.chain().focus().toggleBold().run(),
-  italic: () => editor.chain().focus().toggleItalic().run(),
-  underline: () => editor.chain().focus().toggleUnderline().run(),
-  strike: () => editor.chain().focus().toggleStrike().run(),
-  subscript: () => editor.chain().focus().unsetSuperscript().toggleSubscript().run(),
-  superscript: () => editor.chain().focus().unsetSubscript().toggleSuperscript().run(),
+  bold: () => ed().chain().focus().toggleBold().run(),
+  italic: () => ed().chain().focus().toggleItalic().run(),
+  underline: () => ed().chain().focus().toggleUnderline().run(),
+  strike: () => ed().chain().focus().toggleStrike().run(),
+  subscript: () => ed().chain().focus().unsetSuperscript().toggleSubscript().run(),
+  superscript: () => ed().chain().focus().unsetSubscript().toggleSuperscript().run(),
   growFont: () => stepFont(1),
   shrinkFont: () => stepFont(-1),
   clearFormat: clearFormatting,
-  fontColor: () => editor.chain().focus().setColor(app.fontColor).run(),
-  highlight: () => editor.chain().focus().toggleHighlight({ color: app.highlight }).run(),
-  bulletList: () => editor.chain().focus().toggleBulletList().run(),
-  orderedList: () => editor.chain().focus().toggleOrderedList().run(),
-  indent: () => editor.chain().focus().indent().run(),
-  outdent: () => editor.chain().focus().outdent().run(),
+  fontColor: () => ed().chain().focus().setColor(app.fontColor).run(),
+  highlight: () => ed().chain().focus().toggleHighlight({ color: app.highlight }).run(),
+  bulletList: () => ed().chain().focus().toggleBulletList().run(),
+  orderedList: () => ed().chain().focus().toggleOrderedList().run(),
+  indent: () => ed().chain().focus().indent().run(),
+  outdent: () => ed().chain().focus().outdent().run(),
   alignLeft: () => setAlign('left'),
   alignCenter: () => setAlign('center'),
   alignRight: () => setAlign('right'),
   alignJustify: () => setAlign('justify'),
   find: () => openFind(false),
   replace: () => openFind(true),
-  selectAll: () => editor.chain().focus().selectAll().run(),
-  pageBreak: () => editor.chain().focus().setPageBreak().run(),
+  selectAll: () => ed().chain().focus().selectAll().run(),
+  pageBreak: () => ed().chain().focus().setPageBreak().run(),
   image: async () => {
     const src = await api.pickImage()
     if (src) await insertImage(src)
   },
   link: openLinkDialog,
-  hr: () => editor.chain().focus().setHorizontalRule().run(),
+  hr: () => ed().chain().focus().setHorizontalRule().run(),
   date: () => {
     const text = new Date().toLocaleDateString(undefined, { year: 'numeric', month: 'long', day: 'numeric' })
-    editor.chain().focus().command(({ tr }) => (tr.insertText(text), true)).run()
+    ed().chain().focus().command(({ tr }) => (tr.insertText(text), true)).run()
   },
   zoomIn: () => setZoom(app.zoom + 10),
   zoomOut: () => setZoom(app.zoom - 10),
   zoom100: () => setZoom(100),
   pageWidth: () => setZoom(((workspace.clientWidth - 48) / px(app.page.width)) * 100),
-  rowAbove: () => editor.chain().focus().addRowBefore().run(),
-  rowBelow: () => editor.chain().focus().addRowAfter().run(),
-  colLeft: () => editor.chain().focus().addColumnBefore().run(),
-  colRight: () => editor.chain().focus().addColumnAfter().run(),
-  deleteRow: () => editor.chain().focus().deleteRow().run(),
-  deleteCol: () => editor.chain().focus().deleteColumn().run(),
-  deleteTable: () => editor.chain().focus().deleteTable().run(),
-  mergeCells: () => editor.chain().focus().mergeCells().run(),
-  splitCell: () => editor.chain().focus().splitCell().run(),
-  headerRow: () => editor.chain().focus().toggleHeaderRow().run(),
+  rowAbove: () => ed().chain().focus().addRowBefore().run(),
+  rowBelow: () => ed().chain().focus().addRowAfter().run(),
+  colLeft: () => ed().chain().focus().addColumnBefore().run(),
+  colRight: () => ed().chain().focus().addColumnAfter().run(),
+  deleteRow: () => ed().chain().focus().deleteRow().run(),
+  deleteCol: () => ed().chain().focus().deleteColumn().run(),
+  deleteTable: () => ed().chain().focus().deleteTable().run(),
+  mergeCells: () => ed().chain().focus().mergeCells().run(),
+  splitCell: () => ed().chain().focus().splitCell().run(),
+  headerRow: () => ed().chain().focus().toggleHeaderRow().run(),
+
+  // Insert
+  header: () => chrome.editHeaderFooter('header', chrome.pageOfSelection()),
+  footer: () => chrome.editHeaderFooter('footer', chrome.pageOfSelection()),
+  pageNumber: () => insertPageNumber(false),
+  pageXofY: () => insertPageNumber(true),
+  textBox: () =>
+    editor
+      .chain()
+      .focus()
+      .insertContent({ type: 'textBox', attrs: { width: 240 }, content: [{ type: 'paragraph', content: [{ type: 'text', text: 'Type text here' }] }] })
+      .run(),
+  footnote: () => chrome.insertNote('footnote'),
+  endnote: () => chrome.insertNote('endnote'),
+
+  // Header & Footer
+  closeHF: () => (chrome.close(), editor.commands.focus()),
+  titlePage: () => toggleLayoutFlag('titlePage'),
+  evenOdd: () => toggleLayoutFlag('evenOdd'),
+  gotoHeader: () => switchHF('header'),
+  gotoFooter: () => switchHF('footer'),
+
+  // Review
+  newComment: () => chrome.newComment(),
+  deleteComment: () => chrome.deleteComment(),
+  prevComment: () => chrome.gotoComment(-1),
+  nextComment: () => chrome.gotoComment(1),
+  trackChanges: () => {
+    review.tracking = !review.tracking
+    scheduleUI()
+  },
+  acceptChange: () => applyReview(true, false),
+  acceptAll: () => applyReview(true, true),
+  rejectChange: () => applyReview(false, false),
+  rejectAll: () => applyReview(false, true),
+  prevChange: () => gotoChange(-1),
+  nextChange: () => gotoChange(1),
+}
+
+/** Puts a page number (or "Page X of Y") in the footer, or at the caret in an open header/footer. */
+function insertPageNumber(ofTotal: boolean) {
+  const content = ofTotal
+    ? [{ type: 'text', text: 'Page ' }, { type: 'field', attrs: { kind: 'page' } }, { type: 'text', text: ' of ' }, { type: 'field', attrs: { kind: 'pages' } }]
+    : [{ type: 'field', attrs: { kind: 'page' } }]
+  if (!subEditor || (subKind !== 'header' && subKind !== 'footer')) chrome.editHeaderFooter('footer', chrome.pageOfSelection())
+  const sub = subEditor as Editor | null
+  if (!sub) return
+  const empty = !sub.state.doc.textContent.trim() && !sub.state.doc.firstChild?.childCount
+  if (empty) {
+    sub.commands.setContent({ type: 'doc', content: [{ type: 'paragraph', attrs: { textAlign: 'center' }, content }] })
+    sub.commands.focus('end')
+  } else sub.chain().focus().insertContent(content).run()
+}
+
+function toggleLayoutFlag(flag: 'titlePage' | 'evenOdd') {
+  const open = chrome.current()
+  const slot = open && (open.kind === 'header' || open.kind === 'footer') ? open.kind : null
+  const page = open ? Number(open.host.dataset.page ?? 0) : 0
+  chrome.close()
+  editor.view.dispatch(editor.state.tr.setDocAttribute(flag, !editor.state.doc.attrs[flag]))
+  if (slot) requestAnimationFrame(() => chrome.editHeaderFooter(slot, page))
+}
+
+function switchHF(slot: 'header' | 'footer') {
+  const open = chrome.current()
+  const page = open ? Number(open.host.dataset.page ?? 0) : chrome.pageOfSelection()
+  chrome.editHeaderFooter(slot, page)
+}
+
+function applyReview(accept: boolean, all: boolean) {
+  const tr = resolveChanges(editor.state, accept, all)
+  if (tr) editor.view.dispatch(tr)
+  editor.commands.focus()
+  if (!all && tr) gotoChange(1)
+}
+
+function gotoChange(dir: 1 | -1) {
+  const changes = collectChanges(editor.state.doc)
+  if (!changes.length) return
+  const { from, to } = editor.state.selection
+  const next =
+    dir > 0
+      ? changes.find((c) => c.from >= to && c.from !== from) ?? changes[0]
+      : [...changes].reverse().find((c) => c.to <= from && c.from !== from) ?? changes[changes.length - 1]
+  editor.chain().focus().setTextSelection({ from: next.from, to: next.to }).scrollIntoView().run()
 }
 
 // Ribbon buttons keep the editor's selection: act on click, never take focus.
@@ -464,6 +658,19 @@ document.addEventListener('mousedown', (e) => {
 })
 $$('[data-cmd]').forEach((b) => b.addEventListener('click', () => void commands[b.dataset.cmd!]?.()))
 $$('[data-style]').forEach((b) => b.addEventListener('click', () => setStyle(b.dataset.style!)))
+$$('[data-wrap]').forEach((b) =>
+  b.addEventListener('click', () => {
+    const wrap = b.dataset.wrap === 'inline' ? null : b.dataset.wrap
+    const align = wrap ? ed().getAttributes('image').align ?? (wrap === 'topBottom' ? 'center' : 'right') : null
+    ed().chain().focus().updateAttributes('image', { wrap, align }).run()
+  }),
+)
+$$('[data-img-align]').forEach((b) =>
+  b.addEventListener('click', () => {
+    const a = ed().getAttributes('image')
+    ed().chain().focus().updateAttributes('image', { align: b.dataset.imgAlign, wrap: a.wrap ?? 'square' }).run()
+  }),
+)
 
 // ================================================================ tabs
 
@@ -480,7 +687,7 @@ const fontSelect = $<HTMLSelectElement>('#font-family')
 for (const f of FONTS) fontSelect.add(new Option(f, f))
 Array.from(fontSelect.options).forEach((o) => (o.style.fontFamily = `'${o.value}'`))
 fontSelect.addEventListener('change', () => {
-  editor.chain().focus().setFontFamily(fontSelect.value).run()
+  ed().chain().focus().setFontFamily(fontSelect.value).run()
 })
 const sizeInput = $<HTMLInputElement>('#font-size')
 $('#font-sizes').append(...FONT_SIZES.map((s) => new Option(String(s))))
@@ -488,9 +695,9 @@ sizeInput.addEventListener('change', () => setFontSize(parseFloat(sizeInput.valu
 sizeInput.addEventListener('keydown', (e) => {
   if (e.key === 'Enter') {
     setFontSize(parseFloat(sizeInput.value))
-    editor.commands.focus()
+    ed().commands.focus()
   }
-  if (e.key === 'Escape') editor.commands.focus()
+  if (e.key === 'Escape') ed().commands.focus()
 })
 sizeInput.addEventListener('focus', () => sizeInput.select())
 
@@ -555,7 +762,7 @@ const onMenuOpen: Record<string, () => void> = {
 
 $$('#spacing-menu [data-line]').forEach((b) =>
   b.addEventListener('click', () => {
-    editor.chain().focus().setLineSpacing(b.dataset.line!).run()
+    ed().chain().focus().setLineSpacing(b.dataset.line!).run()
     closeMenus()
   }),
 )
@@ -564,8 +771,8 @@ $$('#spacing-menu [data-para-space]').forEach((b) =>
     const blk = currentBlock()
     const before = blk?.attrs.spaceBefore ?? (blk?.type.name === 'heading' ? 12 : 0)
     const after = blk?.attrs.spaceAfter ?? 8
-    if (b.dataset.paraSpace === 'before') editor.chain().focus().setParagraphSpacing(before > 0 ? 0 : 12, blk?.attrs.spaceAfter ?? null).run()
-    else editor.chain().focus().setParagraphSpacing(blk?.attrs.spaceBefore ?? null, after > 0 ? 0 : 8).run()
+    if (b.dataset.paraSpace === 'before') ed().chain().focus().setParagraphSpacing(before > 0 ? 0 : 12, blk?.attrs.spaceAfter ?? null).run()
+    else ed().chain().focus().setParagraphSpacing(blk?.attrs.spaceBefore ?? null, after > 0 ? 0 : 8).run()
     closeMenus()
   }),
 )
@@ -668,8 +875,8 @@ buildPalette('color-menu', {
     if (c) {
       app.fontColor = c
       $('#color-swatch').style.background = c
-      editor.chain().focus().setColor(c).run()
-    } else editor.chain().focus().unsetColor().run()
+      ed().chain().focus().setColor(c).run()
+    } else ed().chain().focus().unsetColor().run()
   },
 })
 buildPalette('highlight-menu', {
@@ -680,8 +887,8 @@ buildPalette('highlight-menu', {
     if (c) {
       app.highlight = c
       $('#highlight-swatch').style.background = c
-      editor.chain().focus().setHighlight({ color: c }).run()
-    } else editor.chain().focus().unsetHighlight().run()
+      ed().chain().focus().setHighlight({ color: c }).run()
+    } else ed().chain().focus().unsetHighlight().run()
   },
 })
 buildPalette('shading-menu', {
@@ -689,7 +896,7 @@ buildPalette('shading-menu', {
   colors: themeGrid(),
   standard: true,
   noneLabel: 'No Color',
-  onPick: (c) => editor.chain().focus().setCellAttribute('backgroundColor', c).run(),
+  onPick: (c) => ed().chain().focus().setCellAttribute('backgroundColor', c).run(),
 })
 $('#color-swatch').style.background = app.fontColor
 $('#highlight-swatch').style.background = app.highlight
@@ -722,7 +929,7 @@ $('#highlight-swatch').style.background = app.highlight
   grid.addEventListener('click', (e) => {
     const t = e.target as HTMLElement
     if (!t.dataset.r) return
-    editor.chain().focus().insertTable({ rows: +t.dataset.r!, cols: +t.dataset.c!, withHeaderRow: false }).run()
+    ed().chain().focus().insertTable({ rows: +t.dataset.r!, cols: +t.dataset.c!, withHeaderRow: false }).run()
     closeMenus()
   })
 }
@@ -735,18 +942,18 @@ const linkUrl = $<HTMLInputElement>('#link-url')
 let linkRange: { from: number; to: number } | null = null
 
 function openLinkDialog() {
-  if (editor.isActive('link')) editor.chain().extendMarkRange('link').run()
-  const { from, to } = editor.state.selection
+  if (ed().isActive('link')) ed().chain().extendMarkRange('link').run()
+  const { from, to } = ed().state.selection
   linkRange = { from, to }
-  linkText.value = editor.state.doc.textBetween(from, to, ' ')
-  linkUrl.value = editor.getAttributes('link').href ?? ''
-  $('#link-remove').hidden = !editor.isActive('link')
+  linkText.value = ed().state.doc.textBetween(from, to, ' ')
+  linkUrl.value = ed().getAttributes('link').href ?? ''
+  $('#link-remove').hidden = !ed().isActive('link')
   backdrop.hidden = false
   ;(linkText.value ? linkUrl : linkText).focus()
 }
 function closeLinkDialog() {
   backdrop.hidden = true
-  editor.commands.focus()
+  ed().commands.focus()
 }
 $('#link-dialog').addEventListener('submit', (e) => {
   e.preventDefault()
@@ -755,8 +962,8 @@ $('#link-dialog').addEventListener('submit', (e) => {
   if (!/^[a-z][a-z0-9+.-]*:/i.test(href)) href = href.includes('@') && !href.includes('/') ? `mailto:${href}` : `https://${href}`
   const text = linkText.value || href
   const { from, to } = linkRange
-  const current = editor.state.doc.textBetween(from, to, ' ')
-  const c = editor.chain().focus().setTextSelection({ from, to })
+  const current = ed().state.doc.textBetween(from, to, ' ')
+  const c = ed().chain().focus().setTextSelection({ from, to })
   if (text !== current) c.insertContent({ type: 'text', text, marks: [{ type: 'link', attrs: { href } }] })
   else c.setLink({ href })
   c.run()
@@ -764,7 +971,7 @@ $('#link-dialog').addEventListener('submit', (e) => {
 })
 $('#link-cancel').addEventListener('click', closeLinkDialog)
 $('#link-remove').addEventListener('click', () => {
-  editor.chain().focus().extendMarkRange('link').unsetLink().run()
+  ed().chain().focus().extendMarkRange('link').unsetLink().run()
   closeLinkDialog()
 })
 
@@ -799,7 +1006,7 @@ function openFind(withReplace: boolean) {
 function closeFind() {
   findbar.hidden = true
   setSearch({ query: '' })
-  editor.commands.focus()
+  ed().commands.focus()
 }
 
 function goToMatch(delta: number) {
@@ -874,9 +1081,18 @@ function scheduleUI() {
   if (!uiFrame) uiFrame = requestAnimationFrame(updateUI)
 }
 
+/** Shows or hides a contextual ribbon tab (Table, Picture, Header & Footer). */
+function contextualTab(name: string, show: boolean, select = false) {
+  const tab = $(`[data-tab="${name}"]`)
+  if (tab.hidden !== show) return
+  tab.hidden = !show
+  if (show && select) showTab(name)
+  if (!show && tab.classList.contains('active')) showTab('home')
+}
+
 function updateUI() {
   uiFrame = 0
-  $$('[data-active]').forEach((b) => b.classList.toggle('on', editor.isActive(b.dataset.active!)))
+  $$('[data-active]').forEach((b) => b.classList.toggle('on', ed().isActive(b.dataset.active!)))
   const block = currentBlock()
   const align = block?.attrs.textAlign ?? 'left'
   $$('[data-align]').forEach((b) => b.classList.toggle('on', b.dataset.align === align))
@@ -892,18 +1108,26 @@ function updateUI() {
   if (document.activeElement !== fontSelect) fontSelect.value = font
   if (document.activeElement !== sizeInput) sizeInput.value = String(Math.round(currentFontSize() * 2) / 2)
 
-  $$<HTMLButtonElement>('[data-cmd="undo"]').forEach((b) => (b.disabled = !editor.can().undo()))
-  $$<HTMLButtonElement>('[data-cmd="redo"]').forEach((b) => (b.disabled = !editor.can().redo()))
+  $$<HTMLButtonElement>('[data-cmd="undo"]').forEach((b) => (b.disabled = !ed().can().undo()))
+  $$<HTMLButtonElement>('[data-cmd="redo"]').forEach((b) => (b.disabled = !ed().can().redo()))
 
-  const inTable = editor.isActive('table')
-  const tableTab = $('[data-tab="table"]')
-  if (tableTab.hidden === inTable) {
-    tableTab.hidden = !inTable
-    if (!inTable && tableTab.classList.contains('active')) showTab('home')
+  const inTable = ed().isActive('table')
+  contextualTab('table', inTable)
+  const picture = ed().isActive('image')
+  contextualTab('picture', picture)
+  if (picture) {
+    const a = ed().getAttributes('image')
+    $$('[data-wrap]').forEach((b) => b.classList.toggle('on', (a.wrap ?? 'inline') === b.dataset.wrap))
+    $$('[data-img-align]').forEach((b) => b.classList.toggle('on', !!a.wrap && (a.align ?? 'left') === b.dataset.imgAlign))
   }
+  contextualTab('hf', subKind === 'header' || subKind === 'footer', true)
+  $('[data-cmd="titlePage"]').classList.toggle('on', !!editor.state.doc.attrs.titlePage)
+  $('[data-cmd="evenOdd"]').classList.toggle('on', !!editor.state.doc.attrs.evenOdd)
+  $('[data-cmd="trackChanges"]').classList.toggle('on', review.tracking)
+  $('#st-track').hidden = !review.tracking
   if (inTable) {
-    $<HTMLButtonElement>('[data-cmd="mergeCells"]').disabled = !editor.can().mergeCells()
-    $<HTMLButtonElement>('[data-cmd="splitCell"]').disabled = !editor.can().splitCell()
+    $<HTMLButtonElement>('[data-cmd="mergeCells"]').disabled = !ed().can().mergeCells()
+    $<HTMLButtonElement>('[data-cmd="splitCell"]').disabled = !ed().can().splitCell()
   }
 
   updateStatus()
@@ -942,6 +1166,7 @@ window.addEventListener(
       if (!backdrop.hidden) return closeLinkDialog()
       if (openMenuEl) return closeMenus()
       if (!findbar.hidden) return closeFind()
+      if (subEditor) return run(e, 'closeHF')
     }
     // Never let the web view reload and lose the document.
     if (e.key === 'F5' || (mod && k === 'r' && e.shiftKey)) return e.preventDefault()
@@ -950,10 +1175,14 @@ window.addEventListener(
     if (!mod) return
     if (e.altKey) {
       if (/^[1-4]$/.test(e.key)) return run(e, () => setStyle(`h${e.key}`))
+      if (k === 'm') return run(e, 'newComment')
+      if (k === 'f') return run(e, 'footnote')
+      if (k === 'd') return run(e, 'endnote')
       return
     }
     if (e.shiftKey) {
       if (k === 's') return run(e, 'saveAs')
+      if (k === 'e') return run(e, 'trackChanges')
       if (k === 'n') return run(e, () => setStyle('p'))
       if (e.key === '>' || e.key === '.') return run(e, 'growFont')
       if (e.key === '<' || e.key === ',') return run(e, 'shrinkFont')
@@ -975,10 +1204,10 @@ window.addEventListener(
       ']': 'growFont',
       '[': 'shrinkFont',
       '=': 'subscript',
-      ' ': () => editor.chain().focus().unsetAllMarks().run(),
-      '1': () => editor.chain().focus().setLineSpacing('1').run(),
-      '2': () => editor.chain().focus().setLineSpacing('2').run(),
-      '5': () => editor.chain().focus().setLineSpacing('1.5').run(),
+      ' ': () => ed().chain().focus().unsetAllMarks().run(),
+      '1': () => ed().chain().focus().setLineSpacing('1').run(),
+      '2': () => ed().chain().focus().setLineSpacing('2').run(),
+      '5': () => ed().chain().focus().setLineSpacing('1.5').run(),
       '-': 'zoomOut',
       g: () => {},
       u: 'underline',
@@ -995,9 +1224,25 @@ function run(e: KeyboardEvent, action: string | (() => unknown)) {
   void (typeof action === 'string' ? commands[action]() : action())
 }
 
+/** Word's single line height depends on the font: measure the ones the styles use. */
+function applyLineFactors() {
+  const root = document.documentElement.style
+  root.setProperty('--lf-doc', String(lineFactor(DEFAULT_FONT)))
+  root.setProperty('--lf-heading', String(lineFactor('Calibri Light')))
+  relayout()
+}
+
 // ================================================================ startup
 
 createIcons({ icons })
+applyLineFactors()
+void document.fonts?.ready.then(() => {
+  clearLineFactors()
+  applyLineFactors()
+})
+void api.userName().then((name) => {
+  if (name) Object.assign(me, { name, initials: initials(name) })
+})
 applyPage()
 updateTitle()
 scheduleUI()
@@ -1019,4 +1264,4 @@ void api.launchFile().then((p) => {
 })
 
 // Exposed for automated UI tests.
-;(window as any).chaapa = { editor, app, loadDocument, applyPage }
+;(window as any).chaapa = { editor, app, loadDocument, applyPage, chrome, review, ed: () => ed(), renderMetafiles }

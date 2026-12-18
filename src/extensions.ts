@@ -1,6 +1,7 @@
 import { Extension, Node, mergeAttributes } from '@tiptap/core'
 import { Plugin, PluginKey, EditorState } from '@tiptap/pm/state'
 import { Decoration, DecorationSet, EditorView } from '@tiptap/pm/view'
+import type { Node as PMNode } from '@tiptap/pm/model'
 import { TableCell } from '@tiptap/extension-table'
 
 declare module '@tiptap/core' {
@@ -18,8 +19,11 @@ declare module '@tiptap/core' {
 }
 
 const BLOCKS = ['paragraph', 'heading']
-/** Word's "single" spacing is a little taller than the font size. */
-export const cssLineHeight = (v: string) => (v.endsWith('pt') ? v : String(+(parseFloat(v) * 1.15).toFixed(3)))
+/**
+ * Line spacing: an exact height ("12pt") or a multiple of the font's single
+ * line (--lm), which CSS multiplies by the font's own line factor (--lf).
+ */
+export const lineStyle = (v: string) => (v.endsWith('pt') ? `line-height:${v}` : `--lm:${parseFloat(v) || 1}`)
 const numAttr = (v: string | null) => (v == null || v === '' ? null : Number(v))
 
 /** Line spacing, space before/after and left indent for paragraphs and headings. */
@@ -34,7 +38,7 @@ export const ParagraphFormat = Extension.create({
           lineHeight: {
             default: null,
             parseHTML: (el) => el.getAttribute('data-line-height'),
-            renderHTML: (a) => (a.lineHeight ? { 'data-line-height': a.lineHeight, style: `line-height:${cssLineHeight(String(a.lineHeight))}` } : {}),
+            renderHTML: (a) => (a.lineHeight ? { 'data-line-height': a.lineHeight, style: lineStyle(String(a.lineHeight)) } : {}),
           },
           spaceBefore: {
             default: null,
@@ -156,19 +160,36 @@ export interface PageGeometry {
   marginBottom: number
 }
 
+/** A footnote reference and the height its text needs at the page bottom. */
+export interface NoteSize {
+  pos: number
+  height: number
+}
+
 export const PAGE_GAP = 28
+/** Room for the short rule above a page's footnotes. */
+export const NOTE_SEPARATOR = 14
 const pageKey = new PluginKey<{ decos: DecorationSet; sig: string }>('pagination')
 
 export interface PageInfo {
   pages: number
+  /** Footnote reference positions on each page. */
+  notes: number[][]
 }
 
 /**
  * Lays the document out as separate pages, like Word's Print Layout.
- * Measures each block and inserts a spacer before the first block that would
- * run past the bottom margin. A block taller than a page is not split.
+ * Measures each block and inserts a spacer where a page ends: before a block,
+ * between two lines of a paragraph, or between two table rows. Paragraphs keep
+ * at least two lines on each page (widow and orphan control), and each page
+ * keeps room at its bottom for the footnotes referenced on it.
  */
-export function createPagination(getGeometry: () => PageGeometry, getZoom: () => number, onLayout: (info: PageInfo) => void) {
+export function createPagination(
+  getGeometry: () => PageGeometry,
+  getZoom: () => number,
+  getNotes: () => NoteSize[],
+  onLayout: (info: PageInfo) => void,
+) {
   return Extension.create({
     name: 'pagination',
     addProseMirrorPlugins() {
@@ -188,22 +209,32 @@ export function createPagination(getGeometry: () => PageGeometry, getZoom: () =>
           },
           view(view) {
             let raf = 0
-            const schedule = () => {
+            // A layout that keeps changing its own result stops after a few rounds.
+            let rounds = 0
+            const schedule = (fromLayout = false) => {
+              if (!fromLayout) rounds = 0
+              else if (++rounds > 6) return
               cancelAnimationFrame(raf)
-              raf = requestAnimationFrame(() => layout(view, getGeometry(), getZoom(), onLayout))
+              raf = requestAnimationFrame(() => {
+                const changed = layout(view, getGeometry(), getZoom(), getNotes(), onLayout)
+                if (changed) schedule(true)
+              })
             }
             const onLoad = (e: Event) => {
               if ((e.target as HTMLElement).tagName === 'IMG') schedule()
             }
+            const relayout = () => schedule()
             view.dom.addEventListener('load', onLoad, true)
-            window.addEventListener('chaapa:relayout', schedule)
+            window.addEventListener('chaapa:relayout', relayout)
             schedule()
             return {
-              update: schedule,
+              update: (v, prev) => {
+                if (v.state.doc !== prev.doc) schedule()
+              },
               destroy() {
                 cancelAnimationFrame(raf)
                 view.dom.removeEventListener('load', onLoad, true)
-                window.removeEventListener('chaapa:relayout', schedule)
+                window.removeEventListener('chaapa:relayout', relayout)
               },
             }
           },
@@ -213,83 +244,248 @@ export function createPagination(getGeometry: () => PageGeometry, getZoom: () =>
   })
 }
 
-function layout(view: EditorView, g: PageGeometry, zoom: number, onLayout: (info: PageInfo) => void) {
-  if (!view.dom.isConnected) return
+type Spacer = { pos: number; h: number; kind: 'block' | 'line' | 'row'; indent: number; cols: number }
+
+function layout(view: EditorView, g: PageGeometry, zoom: number, notes: NoteSize[], onLayout: (info: PageInfo) => void): boolean {
+  if (!view.dom.isConnected) return false
   const contentH = g.height - g.marginTop - g.marginBottom
-  const origin = view.dom.getBoundingClientRect().top
-  const spacers = Array.from(view.dom.querySelectorAll<HTMLElement>(':scope .page-spacer')).map((el) => {
+  const box = view.dom.getBoundingClientRect()
+  const origin = box.top
+  const spacers = Array.from(view.dom.querySelectorAll<HTMLElement>('.page-spacer')).map((el) => {
     const r = el.getBoundingClientRect()
     return { top: (r.top - origin) / zoom, h: r.height / zoom }
   })
   // Position with the current spacers taken out.
-  const natural = (y: number) => {
+  const natural = (clientY: number) => {
+    const y = (clientY - origin) / zoom
     let shift = 0
     for (const s of spacers) if (s.top < y - 0.5) shift += s.h
     return y - shift
   }
+  const indentOf = (el: HTMLElement) => Math.max(0, (el.getBoundingClientRect().left - box.left) / zoom)
 
-  type Unit = { pos: number; end: number; el: HTMLElement; isBreak: boolean }
+  // Footnote references, with where they sit on the page.
+  const refs = notes
+    .map((n) => {
+      try {
+        return { ...n, y: natural(view.coordsAtPos(n.pos).top) }
+      } catch {
+        return null
+      }
+    })
+    .filter((n): n is NoteSize & { y: number } => !!n)
+  const notesIn = (from: number, to: number) => refs.filter((n) => n.pos >= from && n.pos < to)
+
+  // Layout units: top-level blocks, list paragraphs, tables, and the endnotes block.
+  type Unit = { pos: number; end: number; el: HTMLElement; kind: 'block' | 'text' | 'table' | 'break' }
   const units: Unit[] = []
-  view.state.doc.forEach((node, offset) => {
-    if (node.type.name === 'bulletList' || node.type.name === 'orderedList') {
-      node.forEach((li, liOffset) => {
-        const pos = offset + 1 + liOffset
-        const el = view.nodeDOM(pos) as HTMLElement | null
-        if (el instanceof HTMLElement) units.push({ pos, end: pos + li.nodeSize, el, isBreak: false })
-      })
-    } else {
-      const el = view.nodeDOM(offset) as HTMLElement | null
-      if (el instanceof HTMLElement) units.push({ pos: offset, end: offset + node.nodeSize, el, isBreak: node.type.name === 'pageBreak' })
+  const add = (node: PMNode, pos: number) => {
+    const name = node.type.name
+    if (name === 'bulletList' || name === 'orderedList' || name === 'listItem') {
+      node.forEach((child, off) => add(child, pos + 1 + off))
+      return
     }
-  })
+    const el = view.nodeDOM(pos) as HTMLElement | null
+    if (!(el instanceof HTMLElement)) return
+    const kind = name === 'pageBreak' ? 'break' : name === 'table' ? 'table' : node.isTextblock ? 'text' : 'block'
+    units.push({ pos, end: pos + node.nodeSize, el, kind })
+  }
+  view.state.doc.forEach((node, offset) => add(node, offset))
+  const endnotes = view.dom.querySelector<HTMLElement>(':scope > .endnotes')
+  if (endnotes) units.push({ pos: view.state.doc.content.size, end: view.state.doc.content.size, el: endnotes, kind: 'block' })
 
   const fill = (used: number) => Math.max(0, Math.round(contentH - used)) + g.marginBottom + PAGE_GAP + g.marginTop
-  const wanted: { pos: number; h: number }[] = []
+  const wanted: Spacer[] = []
+  const pageNotes: number[][] = [[]]
   let pageStart = 0
-  let pages = 1
+  let noteH = 0
+  const noteCost = (list: { height: number }[]) => list.reduce((a, n) => a + n.height, 0) + (noteH === 0 && list.length ? NOTE_SEPARATOR : 0)
+  const fits = (bottom: number, list: { height: number }[]) => bottom - pageStart + noteH + noteCost(list) <= contentH + 0.5
+  const take = (list: (NoteSize & { y: number })[]) => {
+    noteH += noteCost(list)
+    pageNotes[pageNotes.length - 1].push(...list.map((n) => n.pos))
+  }
+  const newPage = (s: Omit<Spacer, 'h'>, at: number) => {
+    wanted.push({ ...s, h: fill(at - pageStart) })
+    pageStart = at
+    noteH = 0
+    pageNotes.push([])
+  }
+
   for (const u of units) {
     const r = u.el.getBoundingClientRect()
-    const top = natural((r.top - origin) / zoom)
+    const top = natural(r.top)
     const bottom = top + r.height / zoom
-    if (u.isBreak) {
-      wanted.push({ pos: u.end, h: fill(bottom - pageStart) })
-      pageStart = bottom
-      pages++
+    if (u.kind === 'break') {
+      newPage({ pos: u.end, kind: 'block', indent: 0, cols: 0 }, bottom)
       continue
     }
-    if (bottom - pageStart > contentH + 0.5 && top > pageStart + 0.5) {
-      wanted.push({ pos: u.pos, h: fill(top - pageStart) })
-      pageStart = top
-      pages++
+    const own = notesIn(u.pos, u.end)
+    if (fits(bottom, own)) {
+      take(own)
+      continue
     }
-    while (bottom - pageStart > contentH + 0.5) {
-      pageStart += contentH // block taller than a page overflows onto the next
-      pages++
+    const empty = top <= pageStart + 0.5
+    if (u.kind === 'text') {
+      const lines = lineStarts(view, u.pos, u.end, natural)
+      if (lines.length > 1) {
+        splitLines(lines, top, bottom)
+        continue
+      }
+    }
+    if (u.kind === 'table') {
+      const rows: { pos: number; top: number; bottom: number }[] = []
+      const table = view.state.doc.nodeAt(u.pos)
+      table?.forEach((row, off) => {
+        const pos = u.pos + 1 + off
+        const el = view.nodeDOM(pos) as HTMLElement | null
+        if (!(el instanceof HTMLElement)) return
+        const rr = el.getBoundingClientRect()
+        const t = natural(rr.top)
+        rows.push({ pos, top: t, bottom: t + rr.height / zoom })
+      })
+      if (rows.length > 1) {
+        const cols = (u.el.querySelector('tr') as HTMLTableRowElement | null)?.cells.length ?? 1
+        rows.forEach((row, i) => {
+          const end = i + 1 < rows.length ? rows[i + 1].pos : u.end
+          const list = notesIn(row.pos, end)
+          const isLast = i === rows.length - 1
+          const rowBottom = isLast ? bottom : row.bottom
+          if (!fits(rowBottom, list) && row.top > pageStart + 0.5) {
+            if (i === 0) newPage({ pos: u.pos, kind: 'block', indent: indentOf(u.el), cols: 0 }, top)
+            else newPage({ pos: row.pos, kind: 'row', indent: indentOf(u.el), cols }, row.top)
+          }
+          take(list)
+          overflow(rowBottom)
+        })
+        continue
+      }
+    }
+    if (!empty) newPage({ pos: u.pos, kind: 'block', indent: indentOf(u.el), cols: 0 }, top)
+    take(own)
+    overflow(bottom)
+
+    /** Lines of one paragraph across as many pages as it needs. */
+    function splitLines(lines: Line[], top: number, bottom: number) {
+      const n = lines.length
+      // Boundary under line i: halfway between its bottom and the next line's top.
+      const under = (i: number) => (i + 1 < n ? (lines[i].bottom + lines[i + 1].top) / 2 : bottom)
+      let s = 0
+      while (s < n) {
+        // How many of the remaining lines fit on this page?
+        let k = 0
+        while (s + k < n && fits(under(s + k), notesFor(s, s + k + 1))) k++
+        if (s + k === n) break
+        const pageEmpty = (s === 0 ? top : lines[s].top) <= pageStart + 0.5
+        if (k > 0) {
+          if (s === 0 && k < 2) k = 0 // orphan: never one line alone at a page bottom
+          else if (n - (s + k) < 2) k = Math.max(s === 0 ? 2 : 1, n - s - 2) // widow
+          if (s + k >= n) k = 0
+        }
+        if (k === 0 && pageEmpty) k = 1 // a line taller than the page
+        if (k === 0) {
+          if (s === 0) newPage({ pos: u.pos, kind: 'block', indent: indentOf(u.el), cols: 0 }, top)
+          else newPage({ pos: lines[s].pos, kind: 'line', indent: indentOf(u.el), cols: 0 }, lines[s].top)
+          continue
+        }
+        take(notesFor(s, s + k))
+        s += k
+        if (s < n) newPage({ pos: lines[s].pos, kind: 'line', indent: indentOf(u.el), cols: 0 }, (lines[s - 1].bottom + lines[s].top) / 2)
+      }
+      take(notesFor(s, n))
+      overflow(bottom)
+      function notesFor(a: number, b: number) {
+        const from = lines[a].pos
+        const to = b < n ? lines[b].pos : u.end
+        return notesIn(a === 0 ? u.pos : from, to)
+      }
     }
   }
 
-  const sig = wanted.map((w) => `${w.pos}:${w.h}`).join(',')
-  onLayout({ pages })
-  if (sig === pageKey.getState(view.state)?.sig) return
-  const decos = wanted.map((w) =>
-    Decoration.widget(
-      w.pos,
-      () => {
-        const el = document.createElement('div')
-        el.className = 'page-spacer'
-        el.contentEditable = 'false'
-        el.style.height = `${w.h}px`
-        const gap = document.createElement('div')
-        gap.className = 'page-gap'
-        gap.style.bottom = `${g.marginTop}px`
-        gap.style.height = `${PAGE_GAP}px`
-        el.appendChild(gap)
-        return el
-      },
-      { side: -1, key: `ps-${w.pos}-${w.h}`, ignoreSelection: true },
-    ),
-  )
+  /** A block taller than a page runs on into the next ones. */
+  function overflow(bottom: number) {
+    while (bottom - pageStart > contentH + 0.5) {
+      pageStart += contentH
+      noteH = 0
+      pageNotes.push([])
+    }
+  }
+
+  const sig = wanted.map((w) => `${w.kind}${w.pos}:${w.h}:${Math.round(w.indent)}`).join(',')
+  onLayout({ pages: pageNotes.length, notes: pageNotes })
+  if (sig === pageKey.getState(view.state)?.sig) return false
+  const decos = wanted.map((w) => Decoration.widget(w.pos, () => spacerDom(w, g), { side: -1, key: `ps-${w.kind}-${w.pos}-${w.h}-${Math.round(w.indent)}`, ignoreSelection: true }))
   view.dispatch(view.state.tr.setMeta(pageKey, { decos: DecorationSet.create(view.state.doc, decos), sig }).setMeta('addToHistory', false))
+  return true
+}
+
+function spacerDom(w: Spacer, g: PageGeometry): HTMLElement {
+  const gap = document.createElement('div')
+  gap.className = 'page-gap'
+  gap.style.bottom = `${g.marginTop}px`
+  gap.style.height = `${PAGE_GAP}px`
+  gap.style.setProperty('--indent', `${w.indent}px`)
+  let el: HTMLElement
+  if (w.kind === 'row') {
+    el = document.createElement('tr')
+    const td = document.createElement('td')
+    td.colSpan = Math.max(1, w.cols)
+    td.appendChild(gap)
+    el.appendChild(td)
+  } else {
+    el = document.createElement(w.kind === 'line' ? 'span' : 'div')
+    el.appendChild(gap)
+  }
+  el.className = `page-spacer ${w.kind}`
+  el.contentEditable = 'false'
+  el.style.height = `${w.h}px`
+  el.style.setProperty('--top', `${g.marginTop}px`)
+  return el
+}
+
+type Line = { pos: number; top: number; bottom: number }
+
+/** The lines of a textblock: where each starts, and its top and bottom. */
+function lineStarts(view: EditorView, from: number, end: number, natural: (y: number) => number): Line[] {
+  const start = from + 1
+  const stop = end - 1
+  if (stop <= start) return []
+  const at = (p: number) => {
+    const c = view.coordsAtPos(p, 1)
+    return { top: natural(c.top), bottom: natural(c.bottom) }
+  }
+  const lines: Line[] = []
+  let p = start
+  let cur = at(p)
+  while (p < stop && lines.length < 5000) {
+    // Find the first position below this line by doubling, then bisecting.
+    let step = 1
+    let lo = p
+    let hi = -1
+    while (lo + step <= stop) {
+      if (at(lo + step).top > cur.bottom - 1) {
+        hi = lo + step
+        break
+      }
+      lo += step
+      step *= 2
+    }
+    let bottom = cur.bottom
+    if (hi === -1) {
+      for (let q = p; q <= stop; q++) bottom = Math.max(bottom, at(q).bottom)
+      lines.push({ pos: p, top: cur.top, bottom })
+      break
+    }
+    while (hi - lo > 1) {
+      const mid = (lo + hi) >> 1
+      if (at(mid).top > cur.bottom - 1) hi = mid
+      else lo = mid
+    }
+    lines.push({ pos: p, top: cur.top, bottom })
+    p = hi
+    cur = at(p)
+  }
+  return lines
 }
 
 // ------------------------------------------------------------------ search
