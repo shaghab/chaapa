@@ -158,13 +158,16 @@ button { font: inherit; color: inherit; }
 /* ------------------------------------------------------------ workspace & page */
 #workspace { flex: 1; overflow: auto; position: relative; background: var(--workspace); }
 #zoom-box { padding: 24px 0 48px; min-width: min-content; display: flex; justify-content: center; }
+/* The paper is as wide as the widest page; the sheets are drawn under the text, one per page.
+   Its text area is the last section's: the first page's top margin, the last section's sides. */
 #paper {
-  background: #fff; width: var(--page-w); flex: none;
+  width: var(--paper-w, var(--page-w)); flex: none; box-sizing: border-box;
   padding: var(--m-top) var(--m-right) var(--m-bottom) var(--m-left);
-  box-shadow: 0 0 0 1px rgba(0,0,0,.06), 0 2px 6px rgba(0,0,0,.16);
-  cursor: text; user-select: text; position: relative;
-  min-height: calc(var(--pages, 1) * var(--page-h, 11in) + (var(--pages, 1) - 1) * var(--gap));
+  cursor: text; user-select: text; position: relative; z-index: 0;
+  min-height: calc(var(--sheets-h, 11in) + (var(--pages, 1) - 1) * var(--gap));
 }
+#sheet-layer { position: absolute; inset: 0; z-index: -1; pointer-events: none; }
+#sheet-layer .sheet { position: absolute; left: 0; background: #fff; box-shadow: 0 0 0 1px rgba(0,0,0,.06), 0 2px 6px rgba(0,0,0,.16); }
 
 /* ------------------------------------------------------------ document content */
 .ProseMirror {
@@ -222,19 +225,35 @@ button { font: inherit; color: inherit; }
   position: relative; top: -0.75em; background: #fff; color: #888; font: 11px 'Segoe UI', sans-serif; padding: 0 6px;
 }
 .ProseMirror .page-break.ProseMirror-selectednode { border-top-color: var(--brand); }
+.ProseMirror .section-break {
+  margin: 6pt 0 0; border-top: 3px double #a0a0a0; text-align: center; height: 0; user-select: none;
+}
+.ProseMirror .section-break span {
+  position: relative; top: -0.8em; background: #fff; color: #888; font: 11px 'Segoe UI', sans-serif; padding: 0 6px;
+}
+.ProseMirror .section-break.ProseMirror-selectednode { border-top-color: var(--brand); }
+/* Blocks of a section whose side margins differ from the last section's (the editor's own). */
+#editor .ProseMirror > .sec { margin-left: calc(var(--dl) + var(--ind, 0px)) !important; margin-right: var(--dr) !important; }
+/* Newspaper columns: the browser balances them; a page's columns end at a spacer spanning them. */
+.ProseMirror .columns { orphans: 1; widows: 1; }
+.ProseMirror .columns .page-spacer { column-span: all; }
+.ProseMirror .columns .tableWrapper, .ProseMirror .columns table, .ProseMirror .columns .text-box, .ProseMirror .columns hr { break-inside: avoid; }
+.ProseMirror .columns > :first-child { margin-top: 0; }
 .ProseMirror .page-spacer { display: block; position: relative; pointer-events: none; user-select: none; }
 .ProseMirror tr.page-spacer { display: table-row; }
 .ProseMirror tr.page-spacer td { border: 0; padding: 0; height: inherit; }
 .ProseMirror .page-gap {
-  position: absolute; left: calc(-1 * var(--m-left) - 8px - var(--indent, 0px)); width: calc(var(--page-w) + 16px);
+  position: absolute; left: calc(-1 * var(--m-left) - 8px - var(--indent, 0px)); width: calc(var(--sw, var(--page-w)) + 16px);
   background: var(--workspace);
   box-shadow: inset 0 7px 6px -6px rgba(0,0,0,.22), inset 0 -7px 6px -6px rgba(0,0,0,.22);
 }
+/* Between pages the sheets leave the workspace showing; only a cut cell must cover its own borders. */
+.ProseMirror .page-spacer:not(.cell) .page-gap { display: none; }
 /* A cut inside a table cell: white over both margins, the page gap on top. */
 .ProseMirror .page-spacer.cell .page-gap { z-index: 1; }
 .ProseMirror .page-spacer.cell .cell-cover {
   position: absolute; z-index: 1; bottom: 0; height: calc(var(--mb) + var(--top) + var(--gap));
-  left: calc(-1 * var(--m-left) - var(--indent, 0px)); width: var(--page-w); background: #fff;
+  left: calc(-1 * var(--m-left) - var(--indent, 0px)); width: var(--sw, var(--page-w)); background: #fff;
 }
 .ProseMirror .page-spacer.cell .cell-pre, .ProseMirror .page-spacer.cell .cell-post { display: none; }
 .ProseMirror .search-match { background: #fff59d; }
@@ -372,7 +391,10 @@ button { font: inherit; color: inherit; }
   .titlebar, .tabs, .ribbon, .statusbar, #findbar, .menu, #modal-backdrop, #comments-pane, .note-measure { display: none !important; }
   #workspace { overflow: visible; background: #fff; }
   #zoom-box, #zoom-box.has-comments { padding: 0; display: block; zoom: 1 !important; }
-  #paper { box-shadow: none; min-height: calc(var(--pages, 1) * var(--page-h) - 2px); }
+  #paper { background: #fff; min-height: calc(var(--sheets-h, 11in) - 2px); }
+  #sheet-layer { display: none; }
+  .ProseMirror .section-break { border: 0; margin: 0; height: 0; }
+  .ProseMirror .section-break span { display: none; }
   #paper.hf-editing #editor { opacity: 1; }
   .ProseMirror .page-spacer { height: var(--top) !important; break-before: page; }
   .ProseMirror .page-gap { display: none; }
@@ -381,7 +403,7 @@ button { font: inherit; color: inherit; }
   .ProseMirror .page-spacer.cell .cell-pre { display: block; position: relative; height: var(--pre); }
   .ProseMirror .page-spacer.cell .cell-post { display: block; position: relative; height: var(--top); break-before: page; }
   .ProseMirror .page-spacer.cell .cell-pre::after, .ProseMirror .page-spacer.cell .cell-post::after {
-    content: ''; position: absolute; z-index: 1; left: calc(-1 * var(--m-left) - var(--indent, 0px)); width: var(--page-w); background: #fff;
+    content: ''; position: absolute; z-index: 1; left: calc(-1 * var(--m-left) - var(--indent, 0px)); width: var(--sw, var(--page-w)); background: #fff;
   }
   .ProseMirror .page-spacer.cell .cell-pre::after { bottom: -48px; height: calc(var(--mb) + 48px); }
   .ProseMirror .page-spacer.cell .cell-post::after { top: 0; bottom: 0; }

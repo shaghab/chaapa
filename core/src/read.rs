@@ -150,7 +150,12 @@ struct Ctx {
     /// Comments whose range is open at the current point of the document.
     open_comments: RefCell<Vec<String>>,
     /// Width of the text column in twips (to tell left from right floats).
-    text_width: f64,
+    /// The text width (twips) of the section being read.
+    text_width: std::cell::Cell<f64>,
+    /// Each section's text width, in order (read ahead, so a section's content knows it).
+    section_widths: Vec<f64>,
+    /// Sections ended by paragraphs, in order (the body's own is the last one).
+    sections: RefCell<Vec<Sect>>,
 }
 
 #[derive(Clone)]
@@ -185,9 +190,95 @@ fn load_rels(files: &HashMap<String, Vec<u8>>, part: &str) -> Rels {
 }
 
 /// Anything that ends up in a block list before list items are grouped.
+#[allow(clippy::enum_variant_names)] // ListItem is the clearest name.
 enum Item {
     Block(Value),
+    /// The end of a section (a paragraph that carries a w:sectPr).
+    Section,
     ListItem { level: u32, ordered: bool, start: i64, inst: Inst, para: Value },
+}
+
+/// One section's layout, as read from its w:sectPr.
+#[derive(Clone, Debug)]
+pub(crate) struct Sect {
+    page: PageSetup,
+    cols: u32,
+    space: f64,
+    /// How the section starts: "nextPage" or "continuous".
+    start: &'static str,
+    title_page: bool,
+    refs: Vec<(bool, String, String)>,
+}
+
+fn read_sect(sect: &Node, defaults: &PageSetup) -> Sect {
+    let mut page = defaults.clone();
+    read_section(sect, &mut page);
+    let (mut cols, mut space) = (1, 0.5);
+    if let Some(c) = child(sect, "cols") {
+        let listed = c.children().filter(|n| n.is_element() && name(n) == "col").count() as u32;
+        cols = num(attr(&c, "num")).map(|n| n as u32).filter(|n| *n > 0).unwrap_or(if listed > 0 { listed } else { 1 });
+        if let Some(s) = num(attr(&c, "space")).or_else(|| c.children().find(|n| n.is_element() && name(n) == "col").and_then(|n| num(attr(&n, "space")))) {
+            space = round2(s / 1440.0);
+        }
+    }
+    let start = match val(sect, "type") {
+        Some("continuous") => "continuous",
+        _ => "nextPage",
+    };
+    let refs = sect
+        .children()
+        .filter(|n| n.is_element() && matches!(name(n), "headerReference" | "footerReference"))
+        .filter_map(|r| Some((name(&r) == "headerReference", attr(&r, "type").unwrap_or("default").to_string(), attr(&r, "id")?.to_string())))
+        .collect();
+    Sect { page, cols: cols.clamp(1, 6), space, start, title_page: flag(sect, "titlePg") == Some(true), refs }
+}
+
+fn page_attrs(p: &PageSetup) -> Value {
+    let r = |v: f64| (v * 1000.0).round() / 1000.0;
+    json!({
+        "width": r(p.width), "height": r(p.height),
+        "marginTop": r(p.margin_top), "marginRight": r(p.margin_right),
+        "marginBottom": r(p.margin_bottom), "marginLeft": r(p.margin_left),
+    })
+}
+
+fn same_page(a: &PageSetup, b: &PageSetup) -> bool {
+    page_attrs(a) == page_attrs(b)
+}
+
+/// Turns the section markers in the body into the editor's model: a
+/// `sectionBreak` (holding the page setup of the section it ends and how the
+/// next one starts) between sections, and a `columns` block around the content
+/// of each section with more than one column.
+fn build_sections(content: Vec<Value>, mut sects: Vec<Sect>, last: Sect) -> Vec<Value> {
+    sects.push(last);
+    let mut groups: Vec<Vec<Value>> = vec![Vec::new()];
+    for b in content {
+        if b["type"] == "__section" {
+            groups.push(Vec::new());
+        } else {
+            groups.last_mut().unwrap().push(b);
+        }
+    }
+    let mut out = Vec::new();
+    for (i, blocks) in groups.into_iter().enumerate() {
+        let s = &sects[i.min(sects.len() - 1)];
+        if i > 0 {
+            let prev = &sects[i - 1];
+            let implied = s.start == "continuous" && same_page(&prev.page, &s.page) && (prev.cols > 1 || s.cols > 1);
+            if !implied {
+                let mut a = page_attrs(&prev.page);
+                a["start"] = json!(s.start);
+                out.push(json!({"type": "sectionBreak", "attrs": a}));
+            }
+        }
+        if s.cols > 1 && !blocks.is_empty() {
+            out.push(json!({"type": "columns", "attrs": {"count": s.cols, "space": s.space}, "content": blocks}));
+        } else {
+            out.extend(blocks);
+        }
+    }
+    out
 }
 
 pub struct Imported {
@@ -230,7 +321,9 @@ pub fn read_docx(bytes: &[u8]) -> Result<Imported, String> {
         endnotes: HashMap::new(),
         comments: Map::new(),
         open_comments: RefCell::new(Vec::new()),
-        text_width: 9360.0,
+        text_width: std::cell::Cell::new(9360.0),
+        section_widths: Vec::new(),
+        sections: RefCell::new(Vec::new()),
     };
     let part_of = |kind: &str| doc_rels.values().find(|r| r.kind == kind && !r.external).map(|r| r.target.clone());
 
@@ -272,7 +365,14 @@ pub fn read_docx(bytes: &[u8]) -> Result<Imported, String> {
     if let Some(sect) = &sect {
         read_section(sect, &mut page);
     }
-    ctx.text_width = ((page.width - page.margin_left - page.margin_right) * 1440.0).max(1440.0);
+    let width_of = |p: &PageSetup| ((p.width - p.margin_left - p.margin_right) * 1440.0).max(1440.0);
+    ctx.section_widths = body
+        .descendants()
+        .filter(|n| n.is_element() && name(n) == "sectPr" && n.parent().is_some_and(|p| name(&p) == "pPr"))
+        .map(|n| width_of(&read_sect(&n, &PageSetup::default()).page))
+        .chain(std::iter::once(width_of(&page)))
+        .collect();
+    ctx.text_width.set(ctx.section_widths[0]);
 
     // Parts the body refers to: notes and comments first, so references resolve.
     if let Some(p) = part_of("footnotes") {
@@ -285,28 +385,31 @@ pub fn read_docx(bytes: &[u8]) -> Result<Imported, String> {
         ctx.comments = ctx.read_comments(&p);
     }
 
-    let mut content = ctx.blocks(&body);
+    let content = ctx.body_blocks(&body);
+    let last = sect.as_ref().map(|s| read_sect(s, &page)).unwrap_or_else(|| read_sect(&body, &page));
+    let sects = ctx.sections.take();
+    // A section without header references inherits the previous section's;
+    // the editor has one set, so take what the last section ends up with.
+    let mut refs: Vec<(bool, String, String)> = Vec::new();
+    for s in sects.iter().chain(std::iter::once(&last)) {
+        for r in &s.refs {
+            refs.retain(|o| (o.0, &o.1) != (r.0, &r.1));
+            refs.push(r.clone());
+        }
+    }
+    let title_page = sects.first().unwrap_or(&last).title_page;
+    let mut content = build_sections(content, sects, last);
     if content.is_empty() {
         content.push(json!({"type": "paragraph"}));
     }
 
-    // Headers and footers of the (last) section.
     let mut headers = Map::new();
     let mut footers = Map::new();
-    let mut title_page = false;
-    if let Some(sect) = &sect {
-        title_page = flag(sect, "titlePg") == Some(true);
-        for r in sect.children().filter(|n| n.is_element()) {
-            let which = match name(&r) {
-                "headerReference" => &mut headers,
-                "footerReference" => &mut footers,
-                _ => continue,
-            };
-            let kind = attr(&r, "type").unwrap_or("default").to_string();
-            let Some(rel) = attr(&r, "id").and_then(|id| doc_rels.get(id)) else { continue };
-            if let Some(blocks) = ctx.read_part_blocks(&rel.target) {
-                which.insert(kind, json!({"type": "doc", "content": blocks}));
-            }
+    for (header, kind, id) in refs {
+        let which = if header { &mut headers } else { &mut footers };
+        let Some(rel) = doc_rels.get(&id) else { continue };
+        if let Some(blocks) = ctx.read_part_blocks(&rel.target) {
+            which.insert(kind, json!({"type": "doc", "content": blocks}));
         }
     }
 
@@ -677,6 +780,13 @@ fn round2(v: f64) -> f64 {
 
 impl Ctx {
     fn blocks(&self, parent: &Node) -> Vec<Value> {
+        let mut blocks = self.body_blocks(parent);
+        blocks.retain(|b| b["type"] != "__section");
+        blocks
+    }
+
+    /// Blocks with a `__section` marker after each section that ends in them.
+    fn body_blocks(&self, parent: &Node) -> Vec<Value> {
         let mut items = Vec::new();
         self.collect_blocks(parent, &mut items);
         group_lists(items)
@@ -726,6 +836,7 @@ impl Ctx {
         let mut st = InlineState::default();
         self.inlines(p, &base, None, look, &mut st);
         let content = merge_text(st.nodes);
+        let sect = child(p, "pPr").and_then(|x| child(&x, "sectPr"));
 
         if ppr.page_break_before == Some(true) {
             out.push(Item::Block(json!({"type": "pageBreak"})));
@@ -756,7 +867,8 @@ impl Ctx {
         let mut list = list;
         for (content, broken) in pieces {
             let last = !broken;
-            if !content.is_empty() || (last && !only_extras) {
+            // The empty paragraph that only carries a section's properties is dropped.
+            if !content.is_empty() || (last && !only_extras && sect.is_none()) {
                 let mut attrs = attrs.clone();
                 let mut node = Map::new();
                 match (list.is_none(), self.heading_level(&ppr)) {
@@ -790,6 +902,14 @@ impl Ctx {
         }
         for tb in st.after.drain(..) {
             out.push(Item::Block(tb));
+        }
+        if let Some(sect) = sect {
+            let mut sections = self.sections.borrow_mut();
+            sections.push(read_sect(&sect, &PageSetup::default()));
+            if let Some(w) = self.section_widths.get(sections.len()) {
+                self.text_width.set(*w);
+            }
+            out.push(Item::Section);
         }
     }
 
@@ -1026,7 +1146,7 @@ impl Ctx {
             Some(_) => "left",
             None => {
                 let off = kid("positionH").and_then(|p| child(&p, "posOffset")).and_then(|o| num(o.text())).unwrap_or(0.0) / 635.0;
-                if off + width_twips / 2.0 > self.text_width / 2.0 { "right" } else { "left" }
+                if off + width_twips / 2.0 > self.text_width.get() / 2.0 { "right" } else { "left" }
             }
         };
         (wrap, align)
@@ -1328,6 +1448,10 @@ fn group_lists(items: Vec<Item>) -> Vec<Value> {
             Item::Block(b) => {
                 flush_list(&mut pending, &mut out);
                 out.push(b);
+            }
+            Item::Section => {
+                flush_list(&mut pending, &mut out);
+                out.push(json!({"type": "__section"}));
             }
         }
     }
