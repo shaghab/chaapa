@@ -17,6 +17,8 @@ export interface ChromeContext {
   extensions: () => AnyExtension[]
   /** A header, footer or note editor opened (or closed: null). */
   onSubEditor: (sub: Editor | null, kind: SubKind | null) => void
+  /** Something was typed that will become part of the document. */
+  markDirty: () => void
   author: () => { name: string; initials: string }
 }
 
@@ -178,6 +180,7 @@ export function setupChrome(ctx: ChromeContext) {
 
   /** Copies what has been typed in the open header/footer/note editor into the document, keeping it open. */
   function flush() {
+    saveComment?.()
     if (!sub) return
     const blocks = sub.editor.getJSON().content ?? []
     const json = JSON.stringify(blocks)
@@ -203,6 +206,8 @@ export function setupChrome(ctx: ChromeContext) {
 
   function editHeaderFooter(slot: Slot, page: number) {
     page = Math.max(0, Math.min(page, info.pages - 1))
+    // Closing re-draws the page layer, so it must happen before the host is looked up.
+    close()
     render()
     const host = layer.querySelector<HTMLElement>(`.hf.${slot}[data-page="${page}"]`)
     if (!host) return
@@ -220,6 +225,8 @@ export function setupChrome(ctx: ChromeContext) {
   }
 
   function editNote(kind: 'footnote' | 'endnote', index: number) {
+    // Closing re-draws the page layer and may commit a note, so it comes first.
+    close()
     const list = collectNotes(editor.state.doc, kind)
     const note = list[index]
     if (!note) return
@@ -274,6 +281,8 @@ export function setupChrome(ctx: ChromeContext) {
 
   const cards = new Map<string, HTMLElement>()
   let commentTimer = 0
+  /** The comment card's text not yet copied into the document, if any. */
+  let saveComment: (() => void) | null = null
 
   function setComment(id: string, c: Comment | null) {
     const all = { ...(attrs().comments ?? {}) }
@@ -327,15 +336,21 @@ export function setupChrome(ctx: ChromeContext) {
     card.innerHTML = `<div class="c-head"><span class="c-avatar"></span><div><div class="c-author"></div><div class="c-date"></div></div><button class="c-delete" title="Delete comment">×</button></div><textarea rows="1" placeholder="Add a comment..."></textarea>`
     const ta = card.querySelector('textarea')!
     const save = () => {
+      clearTimeout(commentTimer)
+      if (saveComment === save) saveComment = null
       const c = attrs().comments?.[id]
       if (c && c.text !== ta.value) editor.view.dispatch(setComment(id, { ...c, text: ta.value }))
     }
     ta.addEventListener('input', () => {
       fit(ta)
+      // Another card's pending text goes in first; one timer serves all cards.
+      if (saveComment && saveComment !== save) saveComment()
       clearTimeout(commentTimer)
+      saveComment = save
       commentTimer = window.setTimeout(save, 400)
+      ctx.markDirty()
     })
-    ta.addEventListener('blur', () => (clearTimeout(commentTimer), save()))
+    ta.addEventListener('blur', save)
     ta.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') (ta.blur(), editor.commands.focus())
     })

@@ -117,6 +117,15 @@ struct Style {
     rpr: RunProps,
 }
 
+/// A numbering instance: its numId, its abstract numbering, and whether it
+/// restarts numbering (a startOverride) rather than continuing the abstract list.
+#[derive(Clone, Default, PartialEq)]
+struct Inst {
+    id: String,
+    abs: String,
+    restart: bool,
+}
+
 #[derive(Clone, Copy)]
 struct ListLevel {
     ordered: bool,
@@ -132,6 +141,7 @@ struct Ctx {
     rels: RefCell<Rels>,
     files: HashMap<String, Vec<u8>>,
     numbering: HashMap<String, HashMap<u32, ListLevel>>,
+    instances: HashMap<String, Inst>,
     theme_major: Option<String>,
     theme_minor: Option<String>,
     footnotes: HashMap<String, Vec<Value>>,
@@ -177,7 +187,7 @@ fn load_rels(files: &HashMap<String, Vec<u8>>, part: &str) -> Rels {
 /// Anything that ends up in a block list before list items are grouped.
 enum Item {
     Block(Value),
-    ListItem { level: u32, ordered: bool, start: i64, para: Value },
+    ListItem { level: u32, ordered: bool, start: i64, inst: Inst, para: Value },
 }
 
 pub struct Imported {
@@ -213,6 +223,7 @@ pub fn read_docx(bytes: &[u8]) -> Result<Imported, String> {
         rels: RefCell::new(doc_rels.clone()),
         files: HashMap::new(),
         numbering: HashMap::new(),
+        instances: HashMap::new(),
         theme_major: None,
         theme_minor: None,
         footnotes: HashMap::new(),
@@ -434,12 +445,15 @@ impl Ctx {
         for n in root.children().filter(|n| n.is_element() && name(n) == "num") {
             let (Some(id), Some(aid)) = (attr(&n, "numId"), val(&n, "abstractNumId")) else { continue };
             let mut levels = abstracts.get(aid).cloned().unwrap_or_default();
+            let mut restart = false;
             for o in n.children().filter(|c| c.is_element() && name(c) == "lvlOverride") {
                 let ilvl = num(attr(&o, "ilvl")).unwrap_or(0.0) as u32;
                 if let Some(s) = num(val(&o, "startOverride")) {
                     levels.entry(ilvl).or_insert(ListLevel { ordered: true, start: 1 }).start = s as i64;
+                    restart = true;
                 }
             }
+            self.instances.insert(id.to_string(), Inst { id: id.to_string(), abs: aid.to_string(), restart });
             self.numbering.insert(id.to_string(), levels);
         }
     }
@@ -713,7 +727,7 @@ impl Ctx {
         self.inlines(p, &base, None, look, &mut st);
         let content = merge_text(st.nodes);
 
-        if ppr.page_break_before == Some(true) || st.break_before {
+        if ppr.page_break_before == Some(true) {
             out.push(Item::Block(json!({"type": "pageBreak"})));
         }
 
@@ -730,43 +744,52 @@ impl Ctx {
 
         let list = ppr.num.as_ref().filter(|(id, _)| id != "0").map(|(id, lvl)| {
             let l = self.numbering.get(id).and_then(|m| m.get(lvl)).copied().unwrap_or(ListLevel { ordered: false, start: 1 });
-            (*lvl, l)
+            let inst = self.instances.get(id).cloned().unwrap_or_else(|| Inst { id: id.clone(), abs: id.clone(), restart: false });
+            (*lvl, l, inst)
         });
 
-        // A paragraph that only carried a page break or text boxes adds nothing itself.
-        let only_break = content.is_empty() && (st.break_after || st.break_before || !st.after.is_empty());
-        if !only_break {
-            let mut node = Map::new();
-            match (list.is_none(), self.heading_level(&ppr)) {
-                (true, Some(level)) => {
-                    node.insert("type".into(), json!("heading"));
-                    attrs.insert("level".into(), json!(level));
-                }
-                _ => {
-                    node.insert("type".into(), json!("paragraph"));
-                    if list.is_none() {
-                        let ind = (ppr.indent_left.unwrap_or(0.0) / 720.0).round() as i64;
-                        if ind > 0 {
-                            attrs.insert("indent".into(), json!(ind.min(8)));
+        // Text before each page break becomes its own paragraph, with the same
+        // paragraph properties; only the first piece keeps the list numbering.
+        let mut pieces: Vec<(Vec<Value>, bool)> = st.pieces.drain(..).map(|p| (merge_text(p), true)).collect();
+        let only_extras = content.is_empty() && (!pieces.is_empty() || !st.after.is_empty());
+        pieces.push((content, false));
+        let mut list = list;
+        for (content, broken) in pieces {
+            let last = !broken;
+            if !content.is_empty() || (last && !only_extras) {
+                let mut attrs = attrs.clone();
+                let mut node = Map::new();
+                match (list.is_none(), self.heading_level(&ppr)) {
+                    (true, Some(level)) => {
+                        node.insert("type".into(), json!("heading"));
+                        attrs.insert("level".into(), json!(level));
+                    }
+                    _ => {
+                        node.insert("type".into(), json!("paragraph"));
+                        if list.is_none() {
+                            let ind = (ppr.indent_left.unwrap_or(0.0) / 720.0).round() as i64;
+                            if ind > 0 {
+                                attrs.insert("indent".into(), json!(ind.min(8)));
+                            }
                         }
                     }
                 }
+                node.insert("attrs".into(), Value::Object(attrs));
+                if !content.is_empty() {
+                    node.insert("content".into(), Value::Array(content));
+                }
+                let node = Value::Object(node);
+                match list.take() {
+                    Some((level, l, inst)) => out.push(Item::ListItem { level, ordered: l.ordered, start: l.start, inst, para: node }),
+                    None => out.push(Item::Block(node)),
+                }
             }
-            node.insert("attrs".into(), Value::Object(attrs));
-            if !content.is_empty() {
-                node.insert("content".into(), Value::Array(content));
-            }
-            let node = Value::Object(node);
-            match list {
-                Some((level, l)) => out.push(Item::ListItem { level, ordered: l.ordered, start: l.start, para: node }),
-                None => out.push(Item::Block(node)),
+            if broken {
+                out.push(Item::Block(json!({"type": "pageBreak"})));
             }
         }
         for tb in st.after.drain(..) {
             out.push(Item::Block(tb));
-        }
-        if st.break_after {
-            out.push(Item::Block(json!({"type": "pageBreak"})));
         }
     }
 
@@ -795,9 +818,14 @@ impl Ctx {
                     if let Some(v) = attr(&n, "date") {
                         a.insert("date".into(), json!(v));
                     }
-                    let prev = st.change.replace(json!({"type": kind, "attrs": a}));
+                    // An insertion can hold a deletion (someone deleted text another
+                    // author inserted); the run then carries both marks.
+                    let mark = json!({"type": kind, "attrs": a});
+                    let prev = st.change.iter().position(|c| c["type"] == kind).map(|i| st.change.remove(i));
+                    st.change.push(mark);
                     self.inlines(&n, base, link, look, st);
-                    st.change = prev;
+                    st.change.retain(|c| c["type"] != kind);
+                    st.change.extend(prev);
                 }
                 "fldSimple" => match field_kind(attr(&n, "instr").unwrap_or("")) {
                     Some(kind) => st.field(kind, base, link, look),
@@ -826,9 +854,7 @@ impl Ctx {
         for id in self.open_comments.borrow().iter() {
             marks.push(json!({"type": "comment", "attrs": {"id": id}}));
         }
-        if let Some(ch) = &st.change {
-            marks.push(ch.clone());
-        }
+        marks.extend(st.change.iter().cloned());
         for c in r.children().filter(|n| n.is_element()) {
             if st.in_field_result() && matches!(name(&c), "t" | "tab" | "br" | "cr" | "noBreakHyphen" | "sym") {
                 continue; // a PAGE/NUMPAGES result is recomputed by the editor
@@ -875,7 +901,7 @@ impl Ctx {
                         st.nodes.push(node);
                     }
                 }
-                "delText" if st.change.as_ref().is_some_and(|c| c["type"] == "deletion") => {
+                "delText" if st.change.iter().any(|c| c["type"] == "deletion") => {
                     st.text(c.text().unwrap_or(""), &marks);
                 }
                 "t" => {
@@ -895,7 +921,8 @@ impl Ctx {
                 }
                 "br" => match attr(&c, "type") {
                     Some("page") => {
-                        if st.nodes.is_empty() { st.break_before = true } else { st.break_after = true }
+                        let before = std::mem::take(&mut st.nodes);
+                        st.pieces.push(before);
                     }
                     _ => st.nodes.push(json!({"type": "hardBreak"})),
                 },
@@ -1057,9 +1084,13 @@ impl Ctx {
             let row_idx = rows.len();
             let mut cells = Vec::new();
             let mut col = 0usize;
-            if let Some(before) = child(&tr, "trPr").and_then(|t| num(val(&t, "gridBefore"))) {
+            let trpr = child(&tr, "trPr");
+            if let Some(before) = trpr.as_ref().and_then(|t| num(val(t, "gridBefore"))) {
                 col += before as usize;
             }
+            let header = trpr.as_ref().and_then(|t| flag(t, "tblHeader")) == Some(true);
+            // Cells above that this row extends; undone if the row ends up empty.
+            let mut extended: Vec<(usize, usize)> = Vec::new();
             for tc in tr.children().filter(|c| c.is_element() && name(c) == "tc") {
                 let tcpr = child(&tc, "tcPr");
                 let span = tcpr.as_ref().and_then(|p| num(val(p, "gridSpan"))).unwrap_or(1.0).max(1.0) as usize;
@@ -1069,6 +1100,7 @@ impl Ctx {
                         let cell: &mut Value = &mut rows[r][i];
                         let rs = cell["attrs"]["rowspan"].as_i64().unwrap_or(1);
                         cell["attrs"]["rowspan"] = json!(rs + 1);
+                        extended.push((r, i));
                         col += span;
                         continue;
                     }
@@ -1093,8 +1125,18 @@ impl Ctx {
                 } else {
                     origin.remove(&col);
                 }
-                cells.push(json!({"type": "tableCell", "attrs": attrs, "content": content}));
+                let kind = if header { "tableHeader" } else { "tableCell" };
+                cells.push(json!({"type": kind, "attrs": attrs, "content": content}));
                 col += span;
+            }
+            // A row made only of vertical-merge continuations can't exist in the
+            // editor; drop it and shrink the merges over it to match.
+            if cells.is_empty() {
+                for (r, i) in extended {
+                    let cell: &mut Value = &mut rows[r][i];
+                    let rs = cell["attrs"]["rowspan"].as_i64().unwrap_or(2);
+                    cell["attrs"]["rowspan"] = json!((rs - 1).max(1));
+                }
             }
             rows.push(cells);
         }
@@ -1113,12 +1155,12 @@ impl Ctx {
 #[derive(Default)]
 struct InlineState {
     nodes: Vec<Value>,
-    break_before: bool,
-    break_after: bool,
+    /// Content before each page break in the paragraph, in order.
+    pieces: Vec<Vec<Value>>,
     /// Blocks (text boxes) found inside the paragraph, placed after it.
     after: Vec<Value>,
     /// Tracked-change mark (insertion/deletion) for runs being read.
-    change: Option<Value>,
+    change: Vec<Value>,
     /// Complex fields (fldChar begin/separate/end) currently open.
     fields: Vec<Fld>,
 }
@@ -1166,9 +1208,7 @@ impl InlineState {
 
     fn field(&mut self, kind: &str, base: &RunProps, link: Option<&str>, look: Look) {
         let mut marks = marks_for(base, link, look);
-        if let Some(c) = &self.change {
-            marks.push(c.clone());
-        }
+        marks.extend(self.change.iter().cloned());
         self.nodes.push(field_node(kind, &marks));
     }
 
@@ -1265,6 +1305,7 @@ struct Li {
     level: u32,
     ordered: bool,
     start: i64,
+    inst: Inst,
     para: Value,
 }
 
@@ -1273,7 +1314,7 @@ fn group_lists(items: Vec<Item>) -> Vec<Value> {
     let mut pending: Vec<Li> = Vec::new();
     for it in items {
         match it {
-            Item::ListItem { level, ordered, start, para } => pending.push(Li { level, ordered, start, para }),
+            Item::ListItem { level, ordered, start, inst, para } => pending.push(Li { level, ordered, start, inst, para }),
             Item::Block(b) => {
                 flush_list(&mut pending, &mut out);
                 out.push(b);
@@ -1296,9 +1337,17 @@ fn flush_list(pending: &mut Vec<Li>, out: &mut Vec<Value>) {
     }
 }
 
+/// Word continues numbering across instances of the same abstract list unless
+/// the new instance restarts it. (Only numbered lists are split this way:
+/// adjacent bullet lists look the same either way.)
+fn starts_new_list(cur: &Inst, next: &Inst) -> bool {
+    cur.id != next.id && (cur.abs != next.abs || next.restart)
+}
+
 fn build_list(items: &[Li], i: &mut usize, level: u32) -> Value {
     let ordered = items[*i].ordered;
     let start = items[*i].start;
+    let inst = items[*i].inst.clone();
     let mut lis: Vec<Value> = Vec::new();
     while *i < items.len() {
         let it = &items[*i];
@@ -1313,7 +1362,7 @@ fn build_list(items: &[Li], i: &mut usize, level: u32) -> Value {
             lis.last_mut().unwrap()["content"].as_array_mut().unwrap().push(nested);
             continue;
         }
-        if it.ordered != ordered && !lis.is_empty() {
+        if !lis.is_empty() && (it.ordered != ordered || (ordered && starts_new_list(&inst, &it.inst))) {
             break;
         }
         let mut para = it.para.clone();

@@ -71,8 +71,8 @@ struct Writer {
     body: String,
     rels: Vec<Rel>,
     media: Vec<(String, Vec<u8>)>,
-    /// (numId, abstractNumId, start) for every list instance.
-    nums: Vec<(u32, u32, i64)>,
+    /// (numId, abstractNumId, level, start) for every list instance.
+    nums: Vec<(u32, u32, u32, i64)>,
     drawing_id: u32,
     text_width: f64,
     /// Bodies of footnotes and endnotes (ids start at 1) and their parts' rels.
@@ -302,7 +302,7 @@ impl Writer {
         let num_id = if ordered {
             let start = list["attrs"]["start"].as_i64().unwrap_or(1);
             let id = self.nums.len() as u32 + 2;
-            self.nums.push((id, 1, start));
+            self.nums.push((id, 1, level.min(8), start));
             id
         } else {
             1
@@ -413,10 +413,11 @@ impl Writer {
                 let _ = write!(self.body, r#"<w:commentRangeStart w:id="{num}"/>"#);
             }
         }
-        let change = marks.iter().find(|m| m["type"] == "insertion" || m["type"] == "deletion");
-        let deleted = change.is_some_and(|c| c["type"] == "deletion");
-        if let Some(c) = change {
-            let tag = if deleted { "del" } else { "ins" };
+        // Text can be both inserted and deleted (by another reviewer): w:ins holds w:del.
+        let changes: Vec<&Value> = ["insertion", "deletion"].iter().filter_map(|k| marks.iter().find(|m| m["type"] == *k)).collect();
+        let deleted = changes.iter().any(|c| c["type"] == "deletion");
+        for c in &changes {
+            let tag = if c["type"] == "deletion" { "del" } else { "ins" };
             self.change_id += 1;
             let _ = write!(self.body, r#"<w:{tag} w:id="{}" w:author="{}""#, self.change_id, esc(c["attrs"]["author"].as_str().unwrap_or("Author")));
             if let Some(d) = c["attrs"]["date"].as_str() {
@@ -454,7 +455,7 @@ impl Writer {
             }
             _ => {}
         }
-        if let Some(c) = change {
+        for c in changes.iter().rev() {
             let _ = write!(self.body, "</w:{}>", if c["type"] == "deletion" { "del" } else { "ins" });
         }
         for &(num, _, end) in &comments {
@@ -859,7 +860,7 @@ fn plain_text(v: &Value) -> String {
     }
 }
 
-fn numbering_xml(nums: &[(u32, u32, i64)]) -> String {
+fn numbering_xml(nums: &[(u32, u32, u32, i64)]) -> String {
     let mut x = String::from(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#);
     let bullets = ["\u{F0B7}", "o", "\u{F0A7}"];
     x.push_str(r#"<w:abstractNum w:abstractNumId="0"><w:multiLevelType w:val="hybridMultilevel"/>"#);
@@ -890,10 +891,10 @@ fn numbering_xml(nums: &[(u32, u32, i64)]) -> String {
     }
     x.push_str("</w:abstractNum>");
     x.push_str(r#"<w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>"#);
-    for (id, abs, start) in nums {
+    for (id, abs, lvl, start) in nums {
         let _ = write!(
             x,
-            r#"<w:num w:numId="{id}"><w:abstractNumId w:val="{abs}"/><w:lvlOverride w:ilvl="0"><w:startOverride w:val="{start}"/></w:lvlOverride></w:num>"#
+            r#"<w:num w:numId="{id}"><w:abstractNumId w:val="{abs}"/><w:lvlOverride w:ilvl="{lvl}"><w:startOverride w:val="{start}"/></w:lvlOverride></w:num>"#
         );
     }
     x.push_str("</w:numbering>");
