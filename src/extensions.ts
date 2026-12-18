@@ -167,6 +167,10 @@ export interface NoteSize {
 }
 
 export const PAGE_GAP = 28
+/** Room a split table row needs on a page before it starts there. */
+const MIN_ROW_START = 24
+/** Printed, a cut cell's filler stops this much short of the sheet end, so it can't spill onto the next sheet. */
+const CELL_PRINT_SLACK = 6
 /** Room for the short rule above a page's footnotes. */
 export const NOTE_SEPARATOR = 14
 const pageKey = new PluginKey<{ decos: DecorationSet; sig: string }>('pagination')
@@ -180,7 +184,9 @@ export interface PageInfo {
 /**
  * Lays the document out as separate pages, like Word's Print Layout.
  * Measures each block and inserts a spacer where a page ends: before a block,
- * between two lines of a paragraph, or between two table rows. Paragraphs keep
+ * between two lines of a paragraph, or between two table rows. A table row
+ * taller than a page is split inside its cells, each cell going on at the top
+ * of the next page. Paragraphs keep
  * at least two lines on each page (widow and orphan control), and each page
  * keeps room at its bottom for the footnotes referenced on it.
  */
@@ -244,22 +250,49 @@ export function createPagination(
   })
 }
 
-type Spacer = { pos: number; h: number; kind: 'block' | 'line' | 'row'; indent: number; cols: number }
+/** cell: a cut inside a table cell, whose borders must stop at the page margins. */
+type Spacer = { pos: number; h: number; kind: 'block' | 'line' | 'row'; indent: number; cols: number; cell?: boolean }
 
 function layout(view: EditorView, g: PageGeometry, zoom: number, notes: NoteSize[], onLayout: (info: PageInfo) => void): boolean {
   if (!view.dom.isConnected) return false
   const contentH = g.height - g.marginTop - g.marginBottom
   const box = view.dom.getBoundingClientRect()
   const origin = box.top
-  const spacers = Array.from(view.dom.querySelectorAll<HTMLElement>('.page-spacer')).map((el) => {
+  // Current spacers. Those inside the cells of a split row sit side by side, not
+  // one under another, so they are kept per cell and the row's growth is measured.
+  const spacers: { top: number; h: number }[] = []
+  const cellSpacers = new Map<HTMLElement, { top: number; h: number }[]>()
+  for (const el of view.dom.querySelectorAll<HTMLElement>('.page-spacer')) {
     const r = el.getBoundingClientRect()
-    return { top: (r.top - origin) / zoom, h: r.height / zoom }
-  })
-  // Position with the current spacers taken out.
-  const natural = (clientY: number) => {
+    const s = { top: (r.top - origin) / zoom, h: r.height / zoom }
+    const cell = el.parentElement?.closest<HTMLElement>('td, th')
+    if (cell && view.dom.contains(cell)) cellSpacers.set(cell, [...(cellSpacers.get(cell) ?? []), s])
+    else spacers.push(s)
+  }
+  const splitRows = new Map<HTMLElement, { bottom: number; shift: number }>()
+  for (const cell of cellSpacers.keys()) {
+    const tr = cell.parentElement as HTMLElement
+    if (splitRows.has(tr)) continue
+    // Grown by: tallest cell with its spacers, less tallest cell without them.
+    let withS = 0
+    let withoutS = 0
+    for (const c of Array.from((tr as HTMLTableRowElement).cells)) {
+      const kids = Array.from(c.children) as HTMLElement[]
+      if (!kids.length) continue
+      const h = (kids[kids.length - 1].getBoundingClientRect().bottom - kids[0].getBoundingClientRect().top) / zoom
+      const own = (cellSpacers.get(c) ?? []).reduce((a, x) => a + x.h, 0)
+      withS = Math.max(withS, h)
+      withoutS = Math.max(withoutS, h - own)
+    }
+    splitRows.set(tr, { bottom: (tr.getBoundingClientRect().bottom - origin) / zoom, shift: Math.max(0, withS - withoutS) })
+  }
+  /** Position with the current spacers taken out; inside a split row, give the cell. */
+  const natural = (clientY: number, cell?: HTMLElement) => {
     const y = (clientY - origin) / zoom
     let shift = 0
     for (const s of spacers) if (s.top < y - 0.5) shift += s.h
+    for (const r of splitRows.values()) if (r.bottom < y + 0.5) shift += r.shift
+    for (const s of (cell && cellSpacers.get(cell)) ?? []) if (s.top < y - 0.5) shift += s.h
     return y - shift
   }
   const indentOf = (el: HTMLElement) => Math.max(0, (el.getBoundingClientRect().left - box.left) / zoom)
@@ -335,27 +368,33 @@ function layout(view: EditorView, g: PageGeometry, zoom: number, notes: NoteSize
       }
     }
     if (u.kind === 'table') {
-      const rows: { pos: number; top: number; bottom: number }[] = []
+      const rows: { pos: number; node: PMNode; el: HTMLElement; top: number; bottom: number }[] = []
       const table = view.state.doc.nodeAt(u.pos)
-      table?.forEach((row, off) => {
+      table?.forEach((node, off) => {
         const pos = u.pos + 1 + off
         const el = view.nodeDOM(pos) as HTMLElement | null
         if (!(el instanceof HTMLElement)) return
         const rr = el.getBoundingClientRect()
-        const t = natural(rr.top)
-        rows.push({ pos, top: t, bottom: t + rr.height / zoom })
+        rows.push({ pos, node, el, top: natural(rr.top), bottom: natural(rr.bottom) })
       })
-      if (rows.length > 1) {
+      const tall = (r: { top: number; bottom: number }) => r.bottom - r.top > contentH + 0.5
+      if (rows.length > 1 || rows.some(tall)) {
         const cols = (u.el.querySelector('tr') as HTMLTableRowElement | null)?.cells.length ?? 1
+        const before = (i: number, at: number) =>
+          i === 0 ? newPage({ pos: u.pos, kind: 'block', indent: indentOf(u.el), cols: 0 }, top) : newPage({ pos: rows[i].pos, kind: 'row', indent: indentOf(u.el), cols }, at)
         rows.forEach((row, i) => {
           const end = i + 1 < rows.length ? rows[i + 1].pos : u.end
           const list = notesIn(row.pos, end)
           const isLast = i === rows.length - 1
           const rowBottom = isLast ? bottom : row.bottom
-          if (!fits(rowBottom, list) && row.top > pageStart + 0.5) {
-            if (i === 0) newPage({ pos: u.pos, kind: 'block', indent: indentOf(u.el), cols: 0 }, top)
-            else newPage({ pos: row.pos, kind: 'row', indent: indentOf(u.el), cols }, row.top)
+          if (tall(row)) {
+            // Start where it is, unless hardly a line's room is left on this page.
+            if (row.top > pageStart + 0.5 && !fits(row.top + MIN_ROW_START, [])) before(i, row.top)
+            splitRow(row, rowBottom)
+            take(list)
+            return
           }
+          if (!fits(rowBottom, list) && row.top > pageStart + 0.5) before(i, row.top)
           take(list)
           overflow(rowBottom)
         })
@@ -365,6 +404,77 @@ function layout(view: EditorView, g: PageGeometry, zoom: number, notes: NoteSize
     if (!empty) newPage({ pos: u.pos, kind: 'block', indent: indentOf(u.el), cols: 0 }, top)
     take(own)
     overflow(bottom)
+
+    /**
+     * A row taller than a page: each cell is cut where the page ends (between
+     * lines, or before a block) and goes on at the top of the next page.
+     */
+    function splitRow(row: { pos: number; node: PMNode; el: HTMLElement; top: number; bottom: number }, rowBottom: number) {
+      const start = pageStart
+      let pages = 0
+      // Where each cell's last page starts and its text ends, per cell.
+      const ends: { pages: number; start: number; bottom: number }[] = []
+      row.node.forEach((cellNode, off) => {
+        const cellPos = row.pos + 1 + off
+        const cellEl = view.nodeDOM(cellPos) as HTMLElement | null
+        if (!(cellEl instanceof HTMLElement)) return
+        const nat = (y: number) => natural(y, cellEl)
+        type Piece = { pos: number; end: number; el: HTMLElement; text: boolean; top: number; bottom: number }
+        const pieces: Piece[] = []
+        const addPiece = (node: PMNode, pos: number) => {
+          const name = node.type.name
+          if (name === 'bulletList' || name === 'orderedList' || name === 'listItem') {
+            node.forEach((child, o) => addPiece(child, pos + 1 + o))
+            return
+          }
+          const el = view.nodeDOM(pos) as HTMLElement | null
+          if (!(el instanceof HTMLElement)) return
+          const r = el.getBoundingClientRect()
+          pieces.push({ pos, end: pos + node.nodeSize, el, text: node.isTextblock, top: nat(r.top), bottom: nat(r.bottom) })
+        }
+        cellNode.forEach((child, o) => addPiece(child, cellPos + 1 + o))
+        let cellStart = start
+        let cellPages = 0
+        let guard = 0
+        while (guard++ < 200) {
+          const limit = cellStart + contentH
+          const p = pieces.find((x) => x.bottom > limit + 0.5)
+          if (!p) break
+          const cut = (pos: number, kind: 'block' | 'line', at: number) => {
+            wanted.push({ pos, kind, indent: indentOf(p.el), cols: 0, h: fill(at - cellStart), cell: true })
+            cellStart = at
+            cellPages++
+          }
+          if (p.top >= limit - 0.5) {
+            cut(p.pos, 'block', p.top)
+            continue
+          }
+          const lines = p.text ? lineStarts(view, p.pos, p.end, nat) : []
+          const j = lines.findIndex((l) => l.bottom > limit + 0.5)
+          if (j > 0) cut(lines[j].pos, 'line', (lines[j - 1].bottom + lines[j].top) / 2)
+          else if (p.top > cellStart + 0.5) cut(p.pos, 'block', p.top)
+          else {
+            // Taller than a page and can't be cut (a picture, a nested table, one huge line): let it run on.
+            cellStart += contentH
+            cellPages++
+          }
+        }
+        const last = pieces[pieces.length - 1]
+        ends.push({ pages: cellPages, start: cellStart, bottom: last ? last.bottom : row.top })
+        pages = Math.max(pages, cellPages)
+      })
+      for (let k = 0; k < pages; k++) {
+        noteH = 0
+        pageNotes.push([])
+      }
+      // The next row starts below the cells that reach the last page.
+      const lastPage = ends.filter((e) => e.pages === pages)
+      const used = Math.max(0, ...lastPage.map((e) => e.bottom - e.start))
+      const textBottom = Math.max(row.top, ...ends.map((e) => e.bottom))
+      const pad = Math.max(0, row.bottom - textBottom)
+      if (pages > 0) pageStart = row.bottom - used - pad
+      overflow(rowBottom)
+    }
 
     /** Lines of one paragraph across as many pages as it needs. */
     function splitLines(lines: Line[], top: number, bottom: number) {
@@ -412,10 +522,10 @@ function layout(view: EditorView, g: PageGeometry, zoom: number, notes: NoteSize
     }
   }
 
-  const sig = wanted.map((w) => `${w.kind}${w.pos}:${w.h}:${Math.round(w.indent)}`).join(',')
+  const sig = wanted.map((w) => `${w.kind}${w.cell ? 'c' : ''}${w.pos}:${w.h}:${Math.round(w.indent)}`).join(',')
   onLayout({ pages: pageNotes.length, notes: pageNotes })
   if (sig === pageKey.getState(view.state)?.sig) return false
-  const decos = wanted.map((w) => Decoration.widget(w.pos, () => spacerDom(w, g), { side: -1, key: `ps-${w.kind}-${w.pos}-${w.h}-${Math.round(w.indent)}`, ignoreSelection: true }))
+  const decos = wanted.map((w) => Decoration.widget(w.pos, () => spacerDom(w, g), { side: -1, key: `ps-${w.kind}${w.cell ? 'c' : ''}-${w.pos}-${w.h}-${Math.round(w.indent)}`, ignoreSelection: true }))
   view.dispatch(view.state.tr.setMeta(pageKey, { decos: DecorationSet.create(view.state.doc, decos), sig }).setMeta('addToHistory', false))
   return true
 }
@@ -425,7 +535,6 @@ function spacerDom(w: Spacer, g: PageGeometry): HTMLElement {
   gap.className = 'page-gap'
   gap.style.bottom = `${g.marginTop}px`
   gap.style.height = `${PAGE_GAP}px`
-  gap.style.setProperty('--indent', `${w.indent}px`)
   let el: HTMLElement
   if (w.kind === 'row') {
     el = document.createElement('tr')
@@ -437,9 +546,21 @@ function spacerDom(w: Spacer, g: PageGeometry): HTMLElement {
     el = document.createElement(w.kind === 'line' ? 'span' : 'div')
     el.appendChild(gap)
   }
-  el.className = `page-spacer ${w.kind}`
+  if (w.cell) {
+    // The cell's borders would run on through the bottom and top margins: cover them.
+    // Printed, the cut is a block filling the rest of the sheet, then a page break.
+    const part = (cls: string) => el.appendChild(document.createElement('div')).classList.add(cls)
+    part('cell-cover')
+    part('cell-pre')
+    part('cell-post')
+    el.appendChild(gap)
+    el.style.setProperty('--mb', `${g.marginBottom}px`)
+    el.style.setProperty('--pre', `${Math.max(0, w.h - PAGE_GAP - g.marginTop - CELL_PRINT_SLACK)}px`)
+  }
+  el.className = `page-spacer ${w.kind}${w.cell ? ' cell' : ''}`
   el.contentEditable = 'false'
   el.style.height = `${w.h}px`
+  el.style.setProperty('--indent', `${w.indent}px`)
   el.style.setProperty('--top', `${g.marginTop}px`)
   return el
 }

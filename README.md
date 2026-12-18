@@ -61,7 +61,9 @@ Known limits:
   line height and turns off kerning and ligatures as Word does by default, so
   pages usually break where Word breaks them. A long line can still wrap one word
   earlier or later, which can move a page break by a line. A table row taller
-  than a page is not split.
+  than a page is split between lines in each cell, like Word; a shorter row that
+  doesn't fit moves to the next page whole, as if "Allow row to break across
+  pages" were off.
 
 ## Project layout
 
