@@ -1093,24 +1093,30 @@ function contextualTab(name: string, show: boolean, select = false) {
   if (!show && tab.classList.contains('active')) showTab('home')
 }
 
-/** The table rows the selection touches. */
+/**
+ * The table rows the selection touches: for each range (a cell selection has one
+ * per cell), the rows between its two ends in the innermost table holding both.
+ */
 function selectedRows(): { pos: number; node: PMNode }[] {
   const { state } = ed()
-  const rows: { pos: number; node: PMNode }[] = []
-  const { from, to, $from } = state.selection
-  state.doc.nodesBetween(from, to, (node, pos) => {
-    if (node.type.name === 'tableRow') rows.push({ pos, node })
-    return node.type.name !== 'tableRow'
-  })
-  if (!rows.length) {
+  const found = new Map<number, PMNode>()
+  for (const { $from, $to } of state.selection.ranges) {
     for (let d = $from.depth; d > 0; d--) {
-      if ($from.node(d).type.name === 'tableRow') {
-        rows.push({ pos: $from.before(d), node: $from.node(d) })
-        break
-      }
+      if ($from.node(d).type.name !== 'tableRow') continue
+      const t = d - 1
+      if ($to.depth <= t || $to.node(t) !== $from.node(t)) continue // the other end is outside this table
+      const table = $from.node(t)
+      const start = $from.start(t)
+      const last = Math.max($from.index(t), $to.index(t))
+      let pos = start
+      table.forEach((row, _off, i) => {
+        if (i >= Math.min($from.index(t), $to.index(t)) && i <= last) found.set(pos, row)
+        pos += row.nodeSize
+      })
+      break
     }
   }
-  return rows
+  return [...found].sort((a, b) => a[0] - b[0]).map(([pos, node]) => ({ pos, node }))
 }
 
 /** Keep the selected rows on one page, or let them break across pages again. */
