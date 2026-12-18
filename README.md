@@ -18,7 +18,7 @@ Windows WebView2 runtime, so the app is small (about 10 MB) and starts fast.
 | **Header & Footer** | Double-click the top or bottom of a page (or Insert → Header / Footer / Page Number): page numbers, "Page X of Y", pictures, Different First Page, Different Odd & Even Pages |
 | **Review** | Footnotes and endnotes, comments in a pane beside the page, Track Changes (insertions and deletions, with author and time), Accept / Reject one or all, Previous / Next |
 | **Picture** | Wrap Text: In Line, Square, Top and Bottom, Behind, In Front; position left / center / right. EMF and WMF pictures are shown and saved back unchanged |
-| **Table** | Insert/delete rows and columns, merge and split cells, header row, cell shading, column resize |
+| **Table** | Insert/delete rows and columns, merge and split cells, header row, keep row together, cell shading, column resize |
 | **Layout** | Margins (Normal/Narrow/Moderate/Wide), Portrait/Landscape, Letter/A4/Legal/A5/Executive |
 | **View** | Print Layout with real pages: long paragraphs and tables continue on the next page, with widow/orphan control and room for footnotes; zoom (Ctrl+wheel, slider), page width |
 | **Editing** | Undo/redo, Find & Replace (match case), spell check, word count, "Page X of Y" |
@@ -60,10 +60,10 @@ Known limits:
 - Pages are laid out by the web view, not by Word. Chaapa uses each font's own
   line height and turns off kerning and ligatures as Word does by default, so
   pages usually break where Word breaks them. A long line can still wrap one word
-  earlier or later, which can move a page break by a line. A table row taller
-  than a page is split between lines in each cell, like Word; a shorter row that
-  doesn't fit moves to the next page whole, as if "Allow row to break across
-  pages" were off.
+  earlier or later, which can move a page break by a line. A table row that
+  reaches past the page end breaks across it between lines in each cell, as in
+  Word, unless it is set to Keep Row Together ("Allow row to break across pages"
+  off). Header rows are not repeated on the next page.
 
 ## Project layout
 

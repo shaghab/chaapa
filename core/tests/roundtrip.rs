@@ -300,3 +300,18 @@ fn deleting_another_authors_insertion_keeps_both_changes() {
     check(&r["doc"]);
     check(&chaapa_core::docx_to_json(&chaapa_core::json_to_docx(&r).unwrap()).unwrap()["doc"]);
 }
+
+#[test]
+fn rows_kept_together_survive_a_round_trip() {
+    let cell = |t: &str| format!("<w:tc>{}</w:tc>", para(t));
+    let body = format!(
+        "<w:tbl><w:tblGrid><w:gridCol w:w=\"2000\"/></w:tblGrid><w:tr><w:trPr><w:cantSplit/></w:trPr>{}</w:tr><w:tr>{}</w:tr></w:tbl>",
+        cell("kept"),
+        cell("free")
+    );
+    let r = chaapa_core::docx_to_json(&docx(&body, None)).unwrap();
+    let rows = |doc: &Value| find(doc, "tableRow").iter().map(|r| r["attrs"]["cantSplit"] == true).collect::<Vec<_>>();
+    assert_eq!(rows(&r["doc"]), [true, false]);
+    let again = chaapa_core::docx_to_json(&chaapa_core::json_to_docx(&r).unwrap()).unwrap();
+    assert_eq!(rows(&again["doc"]), [true, false]);
+}

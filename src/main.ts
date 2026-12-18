@@ -8,11 +8,12 @@ import Highlight from '@tiptap/extension-highlight'
 import TextAlign from '@tiptap/extension-text-align'
 import Subscript from '@tiptap/extension-subscript'
 import Superscript from '@tiptap/extension-superscript'
-import { Table, TableRow, TableHeader } from '@tiptap/extension-table'
+import { Table, TableHeader } from '@tiptap/extension-table'
+import type { Node as PMNode } from '@tiptap/pm/model'
 import { createIcons, icons } from './icons'
 import * as api from './api'
 import type { PageSetup } from './api'
-import { ParagraphFormat, PageBreak, ShadedTableCell, Search, searchKey, createPagination, PAGE_GAP, type SearchState } from './extensions'
+import { ParagraphFormat, PageBreak, ShadedTableCell, WordTableRow, Search, searchKey, createPagination, PAGE_GAP, type SearchState } from './extensions'
 import {
   WordDocument, Field, Footnote, CommentMark, Insertion, Deletion, TrackChanges, TextBox, WordImage, Endnotes, LineMetrics,
   review, resolveChanges, collectChanges, lineFactor, clearLineFactors, refreshFields,
@@ -78,7 +79,7 @@ const contentExtensions = (): AnyExtension[] => [
     resize: { enabled: true, directions: ['top-left', 'top-right', 'bottom-left', 'bottom-right'], minWidth: 16, minHeight: 16, alwaysPreserveAspectRatio: true },
   }),
   Table.configure({ resizable: true, cellMinWidth: 24 }),
-  TableRow,
+  WordTableRow,
   TableHeader,
   ShadedTableCell,
   ParagraphFormat,
@@ -565,6 +566,7 @@ const commands: Record<string, () => unknown> = {
   mergeCells: () => ed().chain().focus().mergeCells().run(),
   splitCell: () => ed().chain().focus().splitCell().run(),
   headerRow: () => ed().chain().focus().toggleHeaderRow().run(),
+  keepRow: () => toggleKeepRow(),
 
   // Insert
   header: () => chrome.editHeaderFooter('header', chrome.pageOfSelection()),
@@ -1091,6 +1093,37 @@ function contextualTab(name: string, show: boolean, select = false) {
   if (!show && tab.classList.contains('active')) showTab('home')
 }
 
+/** The table rows the selection touches. */
+function selectedRows(): { pos: number; node: PMNode }[] {
+  const { state } = ed()
+  const rows: { pos: number; node: PMNode }[] = []
+  const { from, to, $from } = state.selection
+  state.doc.nodesBetween(from, to, (node, pos) => {
+    if (node.type.name === 'tableRow') rows.push({ pos, node })
+    return node.type.name !== 'tableRow'
+  })
+  if (!rows.length) {
+    for (let d = $from.depth; d > 0; d--) {
+      if ($from.node(d).type.name === 'tableRow') {
+        rows.push({ pos: $from.before(d), node: $from.node(d) })
+        break
+      }
+    }
+  }
+  return rows
+}
+
+/** Keep the selected rows on one page, or let them break across pages again. */
+function toggleKeepRow() {
+  const rows = selectedRows()
+  if (!rows.length) return
+  const keep = !rows[0].node.attrs.cantSplit
+  const tr = ed().state.tr
+  for (const r of rows) tr.setNodeMarkup(r.pos, undefined, { ...r.node.attrs, cantSplit: keep })
+  ed().view.dispatch(tr)
+  ed().commands.focus()
+}
+
 function updateUI() {
   uiFrame = 0
   $$('[data-active]').forEach((b) => b.classList.toggle('on', ed().isActive(b.dataset.active!)))
@@ -1114,6 +1147,7 @@ function updateUI() {
 
   const inTable = ed().isActive('table')
   contextualTab('table', inTable)
+  if (inTable) $('[data-cmd="keepRow"]').classList.toggle('on', !!selectedRows()[0]?.node.attrs.cantSplit)
   const picture = ed().isActive('image')
   contextualTab('picture', picture)
   if (picture) {

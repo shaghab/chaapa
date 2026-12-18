@@ -680,8 +680,16 @@ impl Writer {
             let cells = arr(r);
             let header = !cells.is_empty() && cells.iter().all(|c| c["type"] == "tableHeader");
             self.body.push_str("<w:tr>");
-            if header {
-                self.body.push_str("<w:trPr><w:tblHeader/></w:trPr>");
+            let keep = r["attrs"]["cantSplit"] == true;
+            if header || keep {
+                self.body.push_str("<w:trPr>");
+                if keep {
+                    self.body.push_str("<w:cantSplit/>");
+                }
+                if header {
+                    self.body.push_str("<w:tblHeader/>");
+                }
+                self.body.push_str("</w:trPr>");
             }
             let mut col = 0usize;
             let mut it = cells.iter();
