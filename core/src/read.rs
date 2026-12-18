@@ -1068,6 +1068,7 @@ impl Ctx {
             })
             .unwrap_or_default();
 
+        let mut keep: Vec<bool> = Vec::new();
         let mut rows: Vec<Vec<Value>> = Vec::new();
         let mut origin: HashMap<usize, (usize, usize)> = HashMap::new();
         let trs: Vec<Node> = tbl
@@ -1089,6 +1090,8 @@ impl Ctx {
                 col += before as usize;
             }
             let header = trpr.as_ref().and_then(|t| flag(t, "tblHeader")) == Some(true);
+            // "Allow row to break across pages" off.
+            keep.push(trpr.as_ref().and_then(|t| flag(t, "cantSplit")) == Some(true));
             // Cells above that this row extends; undone if the row ends up empty.
             let mut extended: Vec<(usize, usize)> = Vec::new();
             for tc in tr.children().filter(|c| c.is_element() && name(c) == "tc") {
@@ -1142,8 +1145,15 @@ impl Ctx {
         }
         let rows: Vec<Value> = rows
             .into_iter()
-            .filter(|r| !r.is_empty())
-            .map(|cells| json!({"type": "tableRow", "content": cells}))
+            .zip(keep)
+            .filter(|(r, _)| !r.is_empty())
+            .map(|(cells, keep)| {
+                let mut row = json!({"type": "tableRow", "content": cells});
+                if keep {
+                    row["attrs"] = json!({"cantSplit": true});
+                }
+                row
+            })
             .collect();
         if rows.is_empty() {
             return json!({"type": "paragraph"});

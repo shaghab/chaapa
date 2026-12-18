@@ -2,7 +2,7 @@ import { Extension, Node, mergeAttributes } from '@tiptap/core'
 import { Plugin, PluginKey, EditorState } from '@tiptap/pm/state'
 import { Decoration, DecorationSet, EditorView } from '@tiptap/pm/view'
 import type { Node as PMNode } from '@tiptap/pm/model'
-import { TableCell } from '@tiptap/extension-table'
+import { TableCell, TableRow } from '@tiptap/extension-table'
 
 declare module '@tiptap/core' {
   interface Commands<ReturnType> {
@@ -137,6 +137,20 @@ export const PageBreak = Node.create({
   },
 })
 
+/** Table row that can be kept on one page (Word: "Allow row to break across pages" off). */
+export const WordTableRow = TableRow.extend({
+  addAttributes() {
+    return {
+      ...this.parent?.(),
+      cantSplit: {
+        default: false,
+        parseHTML: (el) => el.hasAttribute('data-keep-together'),
+        renderHTML: (a) => (a.cantSplit ? { 'data-keep-together': '' } : {}),
+      },
+    }
+  },
+})
+
 /** Table cell with shading (background colour). */
 export const ShadedTableCell = TableCell.extend({
   addAttributes() {
@@ -167,8 +181,6 @@ export interface NoteSize {
 }
 
 export const PAGE_GAP = 28
-/** Room a split table row needs on a page before it starts there. */
-const MIN_ROW_START = 24
 /** Printed, a cut cell's filler stops this much short of the sheet end, so it can't spill onto the next sheet. */
 const CELL_PRINT_SLACK = 6
 /** Room for the short rule above a page's footnotes. */
@@ -185,8 +197,9 @@ export interface PageInfo {
  * Lays the document out as separate pages, like Word's Print Layout.
  * Measures each block and inserts a spacer where a page ends: before a block,
  * between two lines of a paragraph, or between two table rows. A table row
- * taller than a page is split inside its cells, each cell going on at the top
- * of the next page. Paragraphs keep
+ * that reaches past the page end is split inside its cells, as Word allows by
+ * default, each cell going on at the top of the next page; a row kept together
+ * moves to the next page whole unless it is taller than a page. Paragraphs keep
  * at least two lines on each page (widow and orphan control), and each page
  * keeps room at its bottom for the footnotes referenced on it.
  */
@@ -207,7 +220,11 @@ export function createPagination(
             apply(tr, value) {
               const meta = tr.getMeta(pageKey)
               if (meta) return meta
-              return { decos: value.decos.map(tr.mapping, tr.doc), sig: value.sig }
+              const decos = value.decos.map(tr.mapping, tr.doc)
+              // Spacers dropped by the edit (a replaced document) must be laid out again,
+              // even where the new layout comes out the same as the last one.
+              const kept = decos.find().length === value.decos.find().length
+              return { decos, sig: kept ? value.sig : '' }
             },
           },
           props: {
@@ -378,7 +395,7 @@ function layout(view: EditorView, g: PageGeometry, zoom: number, notes: NoteSize
         rows.push({ pos, node, el, top: natural(rr.top), bottom: natural(rr.bottom) })
       })
       const tall = (r: { top: number; bottom: number }) => r.bottom - r.top > contentH + 0.5
-      if (rows.length > 1 || rows.some(tall)) {
+      if (rows.length) {
         const cols = (u.el.querySelector('tr') as HTMLTableRowElement | null)?.cells.length ?? 1
         const before = (i: number, at: number) =>
           i === 0 ? newPage({ pos: u.pos, kind: 'block', indent: indentOf(u.el), cols: 0 }, top) : newPage({ pos: rows[i].pos, kind: 'row', indent: indentOf(u.el), cols }, at)
@@ -387,15 +404,16 @@ function layout(view: EditorView, g: PageGeometry, zoom: number, notes: NoteSize
           const list = notesIn(row.pos, end)
           const isLast = i === rows.length - 1
           const rowBottom = isLast ? bottom : row.bottom
-          if (tall(row)) {
-            // Start where it is, unless hardly a line's room is left on this page.
-            if (row.top > pageStart + 0.5 && !fits(row.top + MIN_ROW_START, [])) before(i, row.top)
-            splitRow(row, rowBottom)
-            take(list)
-            return
-          }
-          if (!fits(rowBottom, list) && row.top > pageStart + 0.5) before(i, row.top)
-          take(list)
+          const place = () => (take(list), overflow(rowBottom))
+          if (fits(rowBottom, list) || (row.top <= pageStart + 0.5 && !tall(row))) return place()
+          // Kept together: the whole row moves on, unless it can't fit on any page.
+          if (row.node.attrs.cantSplit && !tall(row)) return (before(i, row.top), place())
+          // Otherwise it breaks across the pages, as Word allows by default.
+          if (splitRow(row)) return overflow(rowBottom)
+          // Nothing of it fits on this page: start it on the next one.
+          before(i, row.top)
+          if (fits(rowBottom, list)) return place()
+          splitRow(row)
           overflow(rowBottom)
         })
         continue
@@ -406,20 +424,22 @@ function layout(view: EditorView, g: PageGeometry, zoom: number, notes: NoteSize
     overflow(bottom)
 
     /**
-     * A row taller than a page: each cell is cut where the page ends (between
-     * lines, or before a block) and goes on at the top of the next page.
+     * A row that runs past the page end: each cell is cut where the page ends
+     * (between lines, or before a block) and goes on at the top of the next
+     * page. Footnotes go to the page their reference lands on, and the room
+     * they take is kept free above them. Returns false, changing nothing, when
+     * none of the row's text fits on the current page.
      */
-    function splitRow(row: { pos: number; node: PMNode; el: HTMLElement; top: number; bottom: number }, rowBottom: number) {
-      const start = pageStart
-      let pages = 0
-      // Where each cell's last page starts and its text ends, per cell.
-      const ends: { pages: number; start: number; bottom: number }[] = []
+    function splitRow(row: { pos: number; node: PMNode; el: HTMLElement; top: number; bottom: number }): boolean {
+      type Piece = { pos: number; end: number; el: HTMLElement; text: boolean; top: number; bottom: number }
+      type Cut = { pos: number; kind: 'block' | 'line'; at: number; el: HTMLElement } | 'overflow' | null
+      type Cell = { nat: (y: number) => number; pieces: Piece[]; refs: (NoteSize & { y: number })[]; start: number; pages: number }
+      const cells: Cell[] = []
       row.node.forEach((cellNode, off) => {
         const cellPos = row.pos + 1 + off
         const cellEl = view.nodeDOM(cellPos) as HTMLElement | null
         if (!(cellEl instanceof HTMLElement)) return
         const nat = (y: number) => natural(y, cellEl)
-        type Piece = { pos: number; end: number; el: HTMLElement; text: boolean; top: number; bottom: number }
         const pieces: Piece[] = []
         const addPiece = (node: PMNode, pos: number) => {
           const name = node.type.name
@@ -433,47 +453,93 @@ function layout(view: EditorView, g: PageGeometry, zoom: number, notes: NoteSize
           pieces.push({ pos, end: pos + node.nodeSize, el, text: node.isTextblock, top: nat(r.top), bottom: nat(r.bottom) })
         }
         cellNode.forEach((child, o) => addPiece(child, cellPos + 1 + o))
-        let cellStart = start
-        let cellPages = 0
-        let guard = 0
-        while (guard++ < 200) {
-          const limit = cellStart + contentH
-          const p = pieces.find((x) => x.bottom > limit + 0.5)
-          if (!p) break
-          const cut = (pos: number, kind: 'block' | 'line', at: number) => {
-            wanted.push({ pos, kind, indent: indentOf(p.el), cols: 0, h: fill(at - cellStart), cell: true })
-            cellStart = at
-            cellPages++
-          }
-          if (p.top >= limit - 0.5) {
-            cut(p.pos, 'block', p.top)
-            continue
-          }
-          const lines = p.text ? lineStarts(view, p.pos, p.end, nat) : []
-          const j = lines.findIndex((l) => l.bottom > limit + 0.5)
-          if (j > 0) cut(lines[j].pos, 'line', (lines[j - 1].bottom + lines[j].top) / 2)
-          else if (p.top > cellStart + 0.5) cut(p.pos, 'block', p.top)
-          else {
-            // Taller than a page and can't be cut (a picture, a nested table, one huge line): let it run on.
-            cellStart += contentH
-            cellPages++
-          }
-        }
-        const last = pieces[pieces.length - 1]
-        ends.push({ pages: cellPages, start: cellStart, bottom: last ? last.bottom : row.top })
-        pages = Math.max(pages, cellPages)
+        // Footnote references in this cell, placed with this cell's own spacers taken out.
+        const refsHere = notes
+          .filter((n) => n.pos > cellPos && n.pos < cellPos + cellNode.nodeSize)
+          .map((n) => {
+            try {
+              return { ...n, y: nat(view.coordsAtPos(n.pos).top) }
+            } catch {
+              return null
+            }
+          })
+          .filter((n): n is NoteSize & { y: number } => !!n)
+        cells.push({ nat, pieces, refs: refsHere, start: pageStart, pages: 0 })
       })
-      for (let k = 0; k < pages; k++) {
+
+      /** Where a cell's text must be cut so it ends above `limit`; null if it all fits. */
+      const cutAt = (c: Cell, limit: number): Cut => {
+        const p = c.pieces.find((x) => x.bottom > limit + 0.5)
+        if (!p) return null
+        const atTop = p.top <= c.start + 0.5
+        if (p.top >= limit - 0.5) return { pos: p.pos, kind: 'block', at: p.top, el: p.el }
+        const lines = p.text ? lineStarts(view, p.pos, p.end, c.nat) : []
+        let j = lines.findIndex((l) => l.bottom > limit + 0.5)
+        if (j > 0 && !atTop) {
+          // Widow and orphan control, as for text outside tables.
+          if (lines.length - j === 1 && lines.length > 2) j--
+          if (j === 1 && lines.length > 1) j = 0
+        }
+        if (j > 0) return { pos: lines[j].pos, kind: 'line', at: (lines[j - 1].bottom + lines[j].top) / 2, el: p.el }
+        if (!atTop) return { pos: p.pos, kind: 'block', at: p.top, el: p.el }
+        // Taller than a page and can't be cut (a picture, a nested table, one huge line): let it run on.
+        return 'overflow'
+      }
+      const cost = (list: { height: number }[], base: number) => list.reduce((a, n) => a + n.height, 0) + (base === 0 && list.length ? NOTE_SEPARATOR : 0)
+
+      let active = cells
+      let first = true
+      let guard = 0
+      while (active.length && guard++ < 200) {
+        const base = noteH
+        // The footnotes on this page depend on where the cuts fall, and the cuts on the room
+        // the footnotes leave: settle it in a few rounds.
+        let extra = 0
+        let cuts: Cut[] = []
+        let here: (NoteSize & { y: number })[] = []
+        for (let round = 0; round < 4; round++) {
+          cuts = active.map((c) => cutAt(c, c.start + contentH - base - extra))
+          here = active.flatMap((c, k) => {
+            const cut = cuts[k]
+            const until = cut === null ? Infinity : cut === 'overflow' ? c.start + contentH : cut.at
+            return c.refs.filter((n) => n.y >= c.start - 0.5 && n.y < until - 0.5)
+          })
+          const need = cost(here, base)
+          if (Math.abs(need - extra) < 0.5) break
+          extra = need
+        }
+        if (first) {
+          first = false
+          const nothingFits = cuts.every((cut, k) => cut !== null && cut !== 'overflow' && cut.at <= (active[k].pieces[0]?.top ?? cut.at) + 0.5)
+          if (nothingFits && row.top > pageStart + 0.5) return false
+        }
+        take(here)
+        const next: Cell[] = []
+        active.forEach((c, k) => {
+          const cut = cuts[k]
+          if (cut === null) return
+          if (cut === 'overflow') c.start += contentH
+          else {
+            wanted.push({ pos: cut.pos, kind: cut.kind, indent: indentOf(cut.el), cols: 0, h: fill(cut.at - c.start), cell: true })
+            c.start = cut.at
+          }
+          c.pages++
+          next.push(c)
+        })
+        if (!next.length) break
         noteH = 0
         pageNotes.push([])
+        active = next
       }
+
       // The next row starts below the cells that reach the last page.
-      const lastPage = ends.filter((e) => e.pages === pages)
-      const used = Math.max(0, ...lastPage.map((e) => e.bottom - e.start))
+      const pages = Math.max(0, ...cells.map((c) => c.pages))
+      const ends = cells.map((c) => ({ pages: c.pages, start: c.start, bottom: c.pieces.length ? c.pieces[c.pieces.length - 1].bottom : row.top }))
+      const used = Math.max(0, ...ends.filter((e) => e.pages === pages).map((e) => e.bottom - e.start))
       const textBottom = Math.max(row.top, ...ends.map((e) => e.bottom))
       const pad = Math.max(0, row.bottom - textBottom)
       if (pages > 0) pageStart = row.bottom - used - pad
-      overflow(rowBottom)
+      return true
     }
 
     /** Lines of one paragraph across as many pages as it needs. */
