@@ -81,6 +81,8 @@ struct Writer {
     note_rels: Vec<Rel>,
     /// Run put at the start of the next paragraph (a note's own number).
     para_prefix: Option<String>,
+    /// A w:sectPr for the next paragraph written (the last of its section).
+    sect_ppr: Option<String>,
     /// Comment id -> (number, first node, last node) by node address.
     comment_ids: HashMap<String, (u32, usize, usize)>,
     change_id: u32,
@@ -106,6 +108,7 @@ pub fn write_docx(doc: &Value, page: &PageSetup) -> Result<Vec<u8>, String> {
         endnotes: Vec::new(),
         note_rels: Vec::new(),
         para_prefix: None,
+        sect_ppr: None,
         comment_ids: HashMap::new(),
         change_id: 0,
         parts: Vec::new(),
@@ -144,26 +147,31 @@ pub fn write_docx(doc: &Value, page: &PageSetup) -> Result<Vec<u8>, String> {
         }
     }
 
-    let blocks = arr(doc);
-    w.blocks(blocks, ParaCtx::default(), 0);
-    // A document must end in a paragraph (and so must a table's neighbour).
-    if !w.body.ends_with("</w:p>") {
-        w.body.push_str("<w:p/>");
+    let title_pg = attrs["titlePage"].as_bool() == Some(true);
+    let regions = regions(arr(doc), page);
+    let n = regions.len();
+    for (i, r) in regions.iter().enumerate() {
+        w.text_width = ((r.page.width - r.page.margin_left - r.page.margin_right) * 1440.0).max(1440.0);
+        let sect = sect_pr(r, &refs, title_pg && i == 0);
+        let last = i + 1 == n;
+        for (k, b) in r.blocks.iter().enumerate() {
+            // The section's properties ride on its last paragraph when there is one.
+            // (Not on an empty one: reading drops a paragraph that only ends a section.)
+            if !last && k + 1 == r.blocks.len() && carries_sect(b) {
+                w.sect_ppr = Some(sect.clone());
+            }
+            w.block(b, ParaCtx::default(), 0);
+        }
+        if last {
+            // A document must end in a paragraph (and so must a table's neighbour).
+            if !w.body.ends_with("</w:p>") {
+                w.body.push_str("<w:p/>");
+            }
+            w.body.push_str(&sect);
+        } else if let Some(sect) = w.sect_ppr.take().or_else(|| (!r.blocks.last().is_some_and(|b| carries_sect(b))).then_some(sect)) {
+            let _ = write!(w.body, "<w:p><w:pPr>{sect}</w:pPr></w:p>");
+        }
     }
-    let landscape = page.width > page.height;
-    let tw = |inch: f64| (inch * 1440.0).round() as i64;
-    let _ = write!(
-        w.body,
-        r#"<w:sectPr>{refs}<w:pgSz w:w="{}" w:h="{}"{}/><w:pgMar w:top="{}" w:right="{}" w:bottom="{}" w:left="{}" w:header="720" w:footer="720" w:gutter="0"/><w:cols w:space="720"/>{}</w:sectPr>"#,
-        tw(page.width),
-        tw(page.height),
-        if landscape { r#" w:orient="landscape""# } else { "" },
-        tw(page.margin_top),
-        tw(page.margin_right),
-        tw(page.margin_bottom),
-        tw(page.margin_left),
-        if attrs["titlePage"].as_bool() == Some(true) { "<w:titlePg/>" } else { "" }
-    );
 
     // Notes and comments parts.
     let has_notes = !w.footnotes.is_empty() || !w.endnotes.is_empty();
@@ -214,6 +222,85 @@ pub fn write_docx(doc: &Value, page: &PageSetup) -> Result<Vec<u8>, String> {
     }
     let even_odd = attrs["evenOdd"].as_bool() == Some(true);
     w.package(even_odd, has_notes)
+}
+
+/// A run of top-level blocks that Word keeps as one section.
+struct Region<'a> {
+    blocks: Vec<&'a Value>,
+    page: PageSetup,
+    cols: u32,
+    space: f64,
+    continuous: bool,
+}
+
+/// Splits the body into Word sections. Section breaks end one (and carry its
+/// page setup); a columns block is a section of its own, with continuous
+/// breaks around it. The last section takes the document's page setup.
+fn regions<'a>(blocks: &'a [Value], last_page: &PageSetup) -> Vec<Region<'a>> {
+    // Groups between explicit section breaks: (blocks, page, starts continuous).
+    let mut groups: Vec<(Vec<&Value>, PageSetup, bool)> = vec![(Vec::new(), last_page.clone(), false)];
+    for b in blocks {
+        if b["type"] == "sectionBreak" {
+            let g = groups.last_mut().unwrap();
+            g.1 = PageSetup::from_json(&b["attrs"]);
+            groups.push((Vec::new(), last_page.clone(), b["attrs"]["start"] == "continuous"));
+        } else {
+            groups.last_mut().unwrap().0.push(b);
+        }
+    }
+    let mut out = Vec::new();
+    for (blocks, page, continuous) in groups {
+        let first = out.len();
+        let mut plain: Vec<&Value> = Vec::new();
+        let flush = |plain: &mut Vec<&'a Value>, out: &mut Vec<Region<'a>>| {
+            if !plain.is_empty() {
+                out.push(Region { blocks: std::mem::take(plain), page: page.clone(), cols: 1, space: 0.5, continuous: true });
+            }
+        };
+        for b in blocks {
+            if b["type"] == "columns" {
+                flush(&mut plain, &mut out);
+                let a = &b["attrs"];
+                out.push(Region {
+                    blocks: arr(b).iter().collect(),
+                    page: page.clone(),
+                    cols: a["count"].as_u64().unwrap_or(2).clamp(1, 6) as u32,
+                    space: a["space"].as_f64().filter(|s| *s >= 0.0).unwrap_or(0.5),
+                    continuous: true,
+                });
+            } else {
+                plain.push(b);
+            }
+        }
+        flush(&mut plain, &mut out);
+        if out.len() == first {
+            out.push(Region { blocks: Vec::new(), page: page.clone(), cols: 1, space: 0.5, continuous: true });
+        }
+        out[first].continuous = continuous;
+    }
+    out
+}
+
+fn carries_sect(b: &Value) -> bool {
+    matches!(b["type"].as_str(), Some("paragraph" | "heading")) && !arr(b).is_empty()
+}
+
+fn sect_pr(r: &Region, refs: &str, title_pg: bool) -> String {
+    let p = &r.page;
+    let tw = |inch: f64| (inch * 1440.0).round() as i64;
+    let cols = if r.cols > 1 { format!(r#"<w:cols w:num="{}" w:space="{}"/>"#, r.cols, tw(r.space)) } else { r#"<w:cols w:space="720"/>"#.to_string() };
+    format!(
+        r#"<w:sectPr>{refs}{}<w:pgSz w:w="{}" w:h="{}"{}/><w:pgMar w:top="{}" w:right="{}" w:bottom="{}" w:left="{}" w:header="720" w:footer="720" w:gutter="0"/>{cols}{}</w:sectPr>"#,
+        if r.continuous { r#"<w:type w:val="continuous"/>"# } else { "" },
+        tw(p.width),
+        tw(p.height),
+        if p.width > p.height { r#" w:orient="landscape""# } else { "" },
+        tw(p.margin_top),
+        tw(p.margin_right),
+        tw(p.margin_bottom),
+        tw(p.margin_left),
+        if title_pg { "<w:titlePg/>" } else { "" }
+    )
 }
 
 /// Records, for each comment id, the addresses of the first and last nodes it marks.
@@ -270,6 +357,10 @@ impl Writer {
                 r#"<w:p><w:pPr><w:pBdr><w:bottom w:val="single" w:sz="6" w:space="1" w:color="auto"/></w:pBdr></w:pPr></w:p>"#,
             ),
             "blockquote" => self.blocks(arr(b), ParaCtx { extra_indent: ctx.extra_indent + 1, ..ctx }, list_level),
+            // Only the body's top level makes sections of these (see `regions`); elsewhere,
+            // such as in a header, columns keep their text and a section break is dropped.
+            "columns" => self.blocks(arr(b), ctx, list_level),
+            "sectionBreak" => {}
             "codeBlock" => {
                 let text = arr(b).iter().filter_map(|t| t["text"].as_str()).collect::<String>();
                 for line in text.split('\n') {
@@ -361,6 +452,9 @@ impl Writer {
             Some("right") => ppr.push_str(r#"<w:jc w:val="right"/>"#),
             Some("justify") => ppr.push_str(r#"<w:jc w:val="both"/>"#),
             _ => {}
+        }
+        if let Some(sect) = self.sect_ppr.take() {
+            ppr.push_str(&sect);
         }
         self.body.push_str("<w:p>");
         if !ppr.is_empty() {

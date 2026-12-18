@@ -19,7 +19,7 @@ Windows WebView2 runtime, so the app is small (about 10 MB) and starts fast.
 | **Review** | Footnotes and endnotes, comments in a pane beside the page, Track Changes (insertions and deletions, with author and time), Accept / Reject one or all, Previous / Next |
 | **Picture** | Wrap Text: In Line, Square, Top and Bottom, Behind, In Front; position left / center / right. EMF and WMF pictures are shown and saved back unchanged |
 | **Table** | Insert/delete rows and columns, merge and split cells, header row, keep row together, cell shading, column resize |
-| **Layout** | Margins (Normal/Narrow/Moderate/Wide), Portrait/Landscape, Letter/A4/Legal/A5/Executive |
+| **Layout** | Margins (Normal/Narrow/Moderate/Wide), Portrait/Landscape, Letter/A4/Legal/A5/Executive, each for the section the cursor is in; section breaks (Next Page, Continuous); one, two or three columns |
 | **View** | Print Layout with real pages: long paragraphs and tables continue on the next page, with widow/orphan control and room for footnotes; zoom (Ctrl+wheel, slider), page width |
 | **Editing** | Undo/redo, Find & Replace (match case), spell check, word count, "Page X of Y" |
 
@@ -42,7 +42,8 @@ sub/superscript, alignment, line spacing, paragraph spacing, indents,
 bullet and numbered lists (nested, with start numbers), tables (merged cells,
 column widths, cell shading), pictures (PNG/JPEG/GIF/BMP; WebP/SVG are
 converted to PNG on save; EMF/WMF are kept as they are), wrapped pictures,
-hyperlinks, page and line breaks, tabs, page size, orientation and margins,
+hyperlinks, page and line breaks, tabs, sections with their own page size,
+orientation and margins (next-page and continuous breaks), columns,
 headers and footers (default, first page, even pages) with page-number fields,
 footnotes, endnotes, comments, tracked insertions and deletions, and text boxes.
 
@@ -52,8 +53,17 @@ Known limits:
   page is not kept. Pictures wrapped "Behind" or "In Front of" text are laid out
   like "Square". A wrapped picture keeps left/center/right placement, not an
   exact offset.
-- Only one page setup per document (the last section's): files with several
-  sections, or with columns, open as one section and one column.
+- Sections: all sections share one set of headers and footers (a section that
+  has its own opens with the last section's), and page numbers don't restart.
+  Even and odd page section breaks open as next-page breaks. Columns are of
+  equal width, without a line between them; the browser balances the columns
+  on each page, so a page that is not full (the last of a section) comes out
+  balanced even where Word would fill the first column first. Pages of
+  different widths are lined up on the left, not centred.
+- Printing a document whose later pages are wider than its first page (a
+  portrait document with a landscape section) prints every page scaled down to
+  the first page's width: the web view lays the document out at the width of
+  its first page. Printing the saved .docx from Word avoids this.
 - Track Changes records typed and deleted text. Formatting changes, and
   paragraphs split or joined while tracking, are not recorded as changes.
   Comment replies and resolved state are not kept.

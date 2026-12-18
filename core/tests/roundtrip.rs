@@ -315,3 +315,86 @@ fn rows_kept_together_survive_a_round_trip() {
     let again = chaapa_core::docx_to_json(&chaapa_core::json_to_docx(&r).unwrap()).unwrap();
     assert_eq!(rows(&again["doc"]), [true, false]);
 }
+
+#[test]
+fn sections_and_columns_round_trip() {
+    let sect = |inner: &str| format!("<w:p><w:pPr><w:sectPr>{inner}</w:sectPr></w:pPr></w:p>");
+    let portrait = r#"<w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>"#;
+    let landscape = r#"<w:pgSz w:w="15840" w:h="12240" w:orient="landscape"/><w:pgMar w:top="720" w:right="720" w:bottom="720" w:left="720"/>"#;
+    let tail = format!("<w:p><w:pPr><w:sectPr><w:type w:val=\"continuous\"/>{portrait}</w:sectPr></w:pPr><w:r><w:t>Tail</w:t></w:r></w:p>");
+    let body = format!(
+        "{}{}{}{}{}{}{}<w:sectPr>{landscape}<w:type w:val=\"nextPage\"/></w:sectPr>",
+        para("Intro"),
+        // Section 1 ends here: portrait, one column.
+        sect(portrait),
+        para("Left"),
+        para("Right"),
+        // Section 2: continuous, two columns, same page.
+        sect(&format!(r#"<w:type w:val="continuous"/>{portrait}<w:cols w:num="2" w:space="360"/>"#)),
+        para("After columns"),
+        // Section 3 ends with text in the same paragraph; then a landscape section.
+        tail,
+    );
+    let r = chaapa_core::docx_to_json(&docx(&body, None)).unwrap();
+    let doc = &r["doc"];
+    assert_eq!(block_types(doc), ["paragraph", "columns", "paragraph", "paragraph", "sectionBreak"]);
+    let cols = &doc["content"][1];
+    assert_eq!(cols["attrs"]["count"], 2);
+    assert_eq!(cols["attrs"]["space"], 0.25);
+    assert_eq!(cols["content"].as_array().unwrap().len(), 2);
+    let brk = &doc["content"][4];
+    assert_eq!(brk["attrs"]["width"], 8.5);
+    assert_eq!(brk["attrs"]["marginLeft"], 1.0);
+    assert_eq!(brk["attrs"]["start"], "nextPage");
+    assert_eq!(r["page"]["width"], 11.0);
+    assert_eq!(r["page"]["marginTop"], 0.5);
+
+    let bytes = chaapa_core::json_to_docx(&r).unwrap();
+    let back = chaapa_core::docx_to_json(&bytes).unwrap();
+    assert_eq!(back["doc"], r["doc"]);
+    assert_eq!(back["page"], r["page"]);
+}
+
+#[test]
+fn section_breaks_written_from_the_editor() {
+    let page = json!({"width": 8.5, "height": 11.0, "marginTop": 1.0, "marginRight": 1.0, "marginBottom": 1.0, "marginLeft": 1.0});
+    let wide = json!({"width": 11.0, "height": 8.5, "marginTop": 1.0, "marginRight": 1.0, "marginBottom": 1.0, "marginLeft": 1.0, "start": "nextPage"});
+    let mut cont = page.clone();
+    cont["start"] = json!("continuous");
+    let p = |t: &str| json!({"type": "paragraph", "content": [{"type": "text", "text": t}]});
+    let doc = json!({"type": "doc", "content": [
+        {"type": "columns", "attrs": {"count": 3, "space": 0.5}, "content": [p("a"), {"type": "table", "content": [{"type": "tableRow", "content": [
+            {"type": "tableCell", "attrs": {"colspan": 1, "rowspan": 1}, "content": [p("cell")]}]}]}]},
+        {"type": "sectionBreak", "attrs": wide},
+        {"type": "paragraph"},
+        {"type": "sectionBreak", "attrs": cont},
+        {"type": "sectionBreak", "attrs": page},
+        p("end"),
+    ]});
+    let payload = json!({"doc": doc, "page": page});
+    let bytes = chaapa_core::json_to_docx(&payload).unwrap();
+    let back = chaapa_core::docx_to_json(&bytes).unwrap();
+    let doc = &back["doc"];
+    assert_eq!(block_types(doc), ["columns", "sectionBreak", "paragraph", "sectionBreak", "sectionBreak", "paragraph"]);
+    assert_eq!(doc["content"][0]["attrs"]["count"], 3);
+    assert_eq!(block_types(&doc["content"][0]), ["paragraph", "table"]);
+    assert_eq!(doc["content"][1]["attrs"]["width"], 11.0);
+    assert_eq!(doc["content"][3]["attrs"]["start"], "continuous");
+    assert_eq!(doc["content"][4]["attrs"]["start"], "nextPage");
+    let again = chaapa_core::docx_to_json(&chaapa_core::json_to_docx(&back).unwrap()).unwrap();
+    assert_eq!(again, back);
+}
+
+#[test]
+fn columns_in_a_header_keep_their_text() {
+    let p = |t: &str| json!({"type": "paragraph", "content": [{"type": "text", "text": t}]});
+    let header = json!({"type": "doc", "content": [{"type": "columns", "attrs": {"count": 2, "space": 0.5}, "content": [p("in header")]}, {"type": "sectionBreak", "attrs": {}}]});
+    let doc = json!({"type": "doc", "attrs": {"headers": {"default": header}}, "content": [p("body")]});
+    let bytes = chaapa_core::json_to_docx(&json!({"doc": doc})).unwrap();
+    let back = chaapa_core::docx_to_json(&bytes).unwrap();
+    let h = &back["doc"]["attrs"]["headers"]["default"];
+    let mut t = vec![];
+    texts(h, &mut t);
+    assert_eq!(t, ["in header"]);
+    assert_eq!(block_types(&back["doc"]), ["paragraph"]);
+}

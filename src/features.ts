@@ -17,6 +17,8 @@ export interface Comment {
 
 /** The document node carries headers, footers and comment texts as attributes. */
 export const WordDocument = Document.extend({
+  // Section breaks and columns sit only at the top level.
+  content: '(block | section)+',
   addAttributes() {
     return {
       headers: { default: null },
