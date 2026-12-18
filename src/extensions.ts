@@ -315,7 +315,8 @@ function layout(view: EditorView, g: PageGeometry, zoom: number, notes: NoteSize
   for (const u of units) {
     const r = u.el.getBoundingClientRect()
     const top = natural(r.top)
-    const bottom = top + r.height / zoom
+    // Through natural() too: a block split earlier holds spacers of its own.
+    const bottom = natural(r.bottom)
     if (u.kind === 'break') {
       newPage({ pos: u.end, kind: 'block', indent: 0, cols: 0 }, bottom)
       continue
@@ -470,6 +471,8 @@ function lineStarts(view: EditorView, from: number, end: number, natural: (y: nu
       lo += step
       step *= 2
     }
+    // The doubling can overshoot the end with a line still to come: probe the end itself.
+    if (hi === -1 && lo < stop && at(stop).top > cur.bottom - 1) hi = stop
     let bottom = cur.bottom
     if (hi === -1) {
       for (let q = p; q <= stop; q++) bottom = Math.max(bottom, at(q).bottom)

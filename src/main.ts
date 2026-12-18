@@ -151,6 +151,7 @@ const chrome = setupChrome({
   zoom: zoomScale,
   extensions: contentExtensions,
   author: () => me,
+  markDirty,
   onSubEditor: (sub, kind) => {
     subEditor?.off('transaction', scheduleUI)
     subEditor?.off('update', markDirty)

@@ -205,7 +205,8 @@ const changeAttrs = () => ({
 export const Insertion = Mark.create({
   name: 'insertion',
   inclusive: false,
-  excludes: 'deletion insertion',
+  // Text can be inserted by one reviewer and deleted by another, as in Word.
+  excludes: 'insertion',
   addAttributes: changeAttrs,
   parseHTML: () => [{ tag: 'ins' }],
   renderHTML: ({ HTMLAttributes }) => ['ins', mergeAttributes(HTMLAttributes, { class: 'change-ins' }), 0],
@@ -214,7 +215,7 @@ export const Insertion = Mark.create({
 export const Deletion = Mark.create({
   name: 'deletion',
   inclusive: false,
-  excludes: 'deletion insertion',
+  excludes: 'deletion',
   addAttributes: changeAttrs,
   parseHTML: () => [{ tag: 'del' }],
   renderHTML: ({ HTMLAttributes }) => ['del', mergeAttributes(HTMLAttributes, { class: 'change-del' }), 0],
@@ -226,7 +227,7 @@ export const SKIP_TRACKING = 'chaapaSkipTracking'
 /**
  * Track Changes: while on, typed text is marked as an insertion and deleted
  * text stays in place, marked as a deletion. Deleting your own tracked
- * insertion removes it for good.
+ * insertion removes it for good; another author's is marked as deleted.
  */
 export const TrackChanges = Extension.create({
   name: 'trackChanges',
@@ -267,7 +268,7 @@ function track(t: Transaction, oldState: EditorState, newState: EditorState): Tr
       }
     }
     if (to <= from) continue
-    // Put deleted text back, marked as deleted (unless it was a tracked insertion).
+    // Put deleted text back, marked as deleted (unless it was this author's tracked insertion).
     const removed = t.docs[i].slice(from, to)
     const at = tr.mapping.map(rest.map(from, -1), -1)
     const before = tr.doc.content.size
@@ -278,7 +279,7 @@ function track(t: Transaction, oldState: EditorState, newState: EditorState): Tr
       if (!node.isInline) return true
       const s = Math.max(pos, at)
       const e = Math.min(pos + node.nodeSize, end)
-      if (node.marks.some((m) => m.type === ins)) drop.push([s, e])
+      if (node.marks.some((m) => m.type === ins && m.attrs.author === review.author)) drop.push([s, e])
       else if (!node.marks.some((m) => m.type === del)) tr.addMark(s, e, del.create(attrs))
       return false
     })
@@ -300,18 +301,26 @@ type Change = { from: number; to: number; mark: PMMark }
 /** Tracked changes, with neighbouring pieces of one change merged. */
 export function collectChanges(doc: PMNode, from = 0, to = doc.content.size): Change[] {
   const out: Change[] = []
+  // The latest piece of each kind, so an insertion and a deletion on the same text merge separately.
+  const last = new Map<string, Change>()
   doc.nodesBetween(from, to, (node, pos) => {
     if (!node.isInline) return true
-    const mark = node.marks.find((m) => m.type.name === 'insertion' || m.type.name === 'deletion')
-    if (!mark) return false
     const s = Math.max(pos, from)
     const e = Math.min(pos + node.nodeSize, to)
-    const last = out[out.length - 1]
-    if (last && last.to === s && last.mark.eq(mark)) last.to = e
-    else out.push({ from: s, to: e, mark })
+    for (const mark of node.marks) {
+      const kind = mark.type.name
+      if (kind !== 'insertion' && kind !== 'deletion') continue
+      const prev = last.get(kind)
+      if (prev && prev.to === s && prev.mark.eq(mark)) prev.to = e
+      else {
+        const c = { from: s, to: e, mark }
+        out.push(c)
+        last.set(kind, c)
+      }
+    }
     return false
   })
-  return out
+  return out.sort((a, b) => a.from - b.from || a.to - b.to)
 }
 
 /** Accepts or rejects the changes in a range, or the change at the caret. */
@@ -321,17 +330,23 @@ export function resolveChanges(state: EditorState, accept: boolean, all: boolean
   if (all) changes = collectChanges(state.doc)
   else if (!empty) changes = collectChanges(state.doc, from, to)
   else {
-    const mark = [...($from.nodeAfter?.marks ?? []), ...($from.nodeBefore?.marks ?? [])].find((m) => m.type.name === 'insertion' || m.type.name === 'deletion')
+    const marks = [...($from.nodeAfter?.marks ?? []), ...($from.nodeBefore?.marks ?? [])].filter((m) => m.type.name === 'insertion' || m.type.name === 'deletion')
+    // The most recent change first: a deletion made over someone's insertion.
+    const mark = marks.find((m) => m.type.name === 'deletion') ?? marks[0]
     const range = mark && getMarkRange($from, mark.type, mark.attrs)
     if (!range || !mark) return null
     changes = [{ from: range.from, to: range.to, mark }]
   }
   if (!changes.length) return null
   const tr = state.tr
-  for (const c of [...changes].reverse()) {
+  // Changes can overlap (an insertion that was then deleted), so map each through the edits so far.
+  for (const c of changes) {
+    const a = tr.mapping.map(c.from, 1)
+    const b = tr.mapping.map(c.to, -1)
+    if (b <= a) continue
     const remove = (c.mark.type.name === 'insertion') !== accept
-    if (remove) tr.delete(c.from, c.to)
-    else tr.removeMark(c.from, c.to, c.mark.type)
+    if (remove) tr.delete(a, b)
+    else tr.removeMark(a, b, c.mark.type)
   }
   return tr.setMeta(SKIP_TRACKING, true)
 }

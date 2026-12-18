@@ -161,3 +161,142 @@ fn writes_new_comments_and_changes_spanning_paragraphs() {
     texts(&a["headers"]["even"], &mut even);
     assert_eq!(even.concat(), "Even");
 }
+
+const W_NS: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+
+/// A minimal .docx with the given body XML and numbering XML.
+fn docx(body: &str, numbering: Option<&str>) -> Vec<u8> {
+    use std::io::Write;
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let opt = zip::write::SimpleFileOptions::default();
+    let num_ct = if numbering.is_some() {
+        r#"<Override PartName="/word/numbering.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/>"#
+    } else {
+        ""
+    };
+    let num_rel = if numbering.is_some() {
+        r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering" Target="numbering.xml"/>"#
+    } else {
+        ""
+    };
+    let mut put = |name: &str, s: String| {
+        zip.start_file(name, opt).unwrap();
+        zip.write_all(s.as_bytes()).unwrap();
+    };
+    put("[Content_Types].xml", format!(r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>{num_ct}</Types>"#));
+    put("_rels/.rels", r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#.into());
+    put("word/_rels/document.xml.rels", format!(r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{num_rel}</Relationships>"#));
+    put("word/document.xml", format!(r#"<?xml version="1.0"?><w:document xmlns:w="{W_NS}"><w:body>{body}</w:body></w:document>"#));
+    if let Some(n) = numbering {
+        put("word/numbering.xml", format!(r#"<?xml version="1.0"?><w:numbering xmlns:w="{W_NS}">{n}</w:numbering>"#));
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+fn para(text: &str) -> String {
+    format!("<w:p><w:r><w:t>{text}</w:t></w:r></w:p>")
+}
+
+fn block_types(doc: &Value) -> Vec<String> {
+    doc["content"].as_array().unwrap().iter().map(|b| b["type"].as_str().unwrap().to_string()).collect()
+}
+
+#[test]
+fn fully_merged_table_rows_keep_a_consistent_shape() {
+    // Column 1 is merged over rows 1-3; row 2 only holds continuations.
+    let cell = |t: &str, m: &str| format!("<w:tc><w:tcPr>{m}</w:tcPr>{}</w:tc>", para(t));
+    let body = format!(
+        "<w:tbl><w:tblGrid><w:gridCol w:w=\"2000\"/><w:gridCol w:w=\"2000\"/></w:tblGrid>\
+         <w:tr>{}{}</w:tr><w:tr>{}{}</w:tr><w:tr>{}{}</w:tr></w:tbl>",
+        cell("A", "<w:vMerge w:val=\"restart\"/>"), cell("B", "<w:vMerge w:val=\"restart\"/>"),
+        cell("", "<w:vMerge/>"), cell("", "<w:vMerge/>"),
+        cell("", "<w:vMerge/>"), cell("C", ""),
+    );
+    let r = chaapa_core::docx_to_json(&docx(&body, None)).unwrap();
+    let rows = find(&r["doc"], "tableRow");
+    assert_eq!(rows.len(), 2, "the all-continuation row is dropped");
+    let cells = find(&r["doc"], "tableCell");
+    assert_eq!(cells[0]["attrs"]["rowspan"], 2, "A spans the two remaining rows");
+    assert_eq!(cells[1]["attrs"]["rowspan"], 1, "B only covered the dropped row");
+    // Every row then has the same width once spans are counted.
+    let again = chaapa_core::docx_to_json(&chaapa_core::json_to_docx(&r).unwrap()).unwrap();
+    assert_eq!(find(&again["doc"], "table"), find(&r["doc"], "table"));
+}
+
+#[test]
+fn page_breaks_inside_a_paragraph_split_it() {
+    let br = r#"<w:r><w:br w:type="page"/></w:r>"#;
+    let body = format!(
+        "<w:p><w:r><w:t>one</w:t></w:r>{br}<w:r><w:t>two</w:t></w:r>{br}{br}<w:r><w:t>three</w:t></w:r></w:p>{}<w:p>{br}<w:r><w:t>five</w:t></w:r></w:p>",
+        para("four")
+    );
+    let r = chaapa_core::docx_to_json(&docx(&body, None)).unwrap();
+    assert_eq!(
+        block_types(&r["doc"]),
+        ["paragraph", "pageBreak", "paragraph", "pageBreak", "pageBreak", "paragraph", "paragraph", "pageBreak", "paragraph"]
+    );
+    let mut t = vec![];
+    texts(&r["doc"], &mut t);
+    assert_eq!(t, ["one", "two", "three", "four", "five"]);
+}
+
+#[test]
+fn adjacent_numbered_lists_that_restart_stay_separate() {
+    let lvl = r#"<w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/></w:lvl>"#;
+    let numbering = format!(
+        "<w:abstractNum w:abstractNumId=\"0\">{lvl}</w:abstractNum><w:abstractNum w:abstractNumId=\"1\">{lvl}</w:abstractNum>\
+         <w:num w:numId=\"1\"><w:abstractNumId w:val=\"0\"/></w:num>\
+         <w:num w:numId=\"2\"><w:abstractNumId w:val=\"1\"/></w:num>\
+         <w:num w:numId=\"3\"><w:abstractNumId w:val=\"1\"/></w:num>\
+         <w:num w:numId=\"4\"><w:abstractNumId w:val=\"1\"/><w:lvlOverride w:ilvl=\"0\"><w:startOverride w:val=\"1\"/></w:lvlOverride></w:num>"
+    );
+    let item = |id: u32, t: &str| format!("<w:p><w:pPr><w:numPr><w:ilvl w:val=\"0\"/><w:numId w:val=\"{id}\"/></w:numPr></w:pPr><w:r><w:t>{t}</w:t></w:r></w:p>");
+    // 1: a,b   2: c  then 3 continues 2's abstract list (d)   4 restarts it (e)
+    let body = [item(1, "a"), item(1, "b"), item(2, "c"), item(3, "d"), item(4, "e")].concat();
+    let r = chaapa_core::docx_to_json(&docx(&body, Some(&numbering))).unwrap();
+    let lists = find(&r["doc"], "orderedList");
+    let sizes: Vec<usize> = lists.iter().map(|l| l["content"].as_array().unwrap().len()).collect();
+    assert_eq!(sizes, [2, 2, 1]);
+    // And they survive a save.
+    let again = chaapa_core::docx_to_json(&chaapa_core::json_to_docx(&r).unwrap()).unwrap();
+    assert_eq!(find(&again["doc"], "orderedList").len(), 3);
+}
+
+#[test]
+fn table_header_rows_survive_a_round_trip() {
+    let doc = json!({"doc": {"type": "doc", "content": [{"type": "table", "content": [
+        {"type": "tableRow", "content": [{"type": "tableHeader", "attrs": {"colspan": 1, "rowspan": 1}, "content": [{"type": "paragraph", "content": [{"type": "text", "text": "H"}]}]}]},
+        {"type": "tableRow", "content": [{"type": "tableCell", "attrs": {"colspan": 1, "rowspan": 1}, "content": [{"type": "paragraph", "content": [{"type": "text", "text": "x"}]}]}]}
+    ]}]}});
+    let r = chaapa_core::docx_to_json(&chaapa_core::json_to_docx(&doc).unwrap()).unwrap();
+    assert_eq!(find(&r["doc"], "tableHeader").len(), 1);
+    assert_eq!(find(&r["doc"], "tableCell").len(), 1);
+}
+
+#[test]
+fn nested_numbered_list_keeps_its_start() {
+    let p = |t: &str| json!({"type": "paragraph", "content": [{"type": "text", "text": t}]});
+    let doc = json!({"doc": {"type": "doc", "content": [{"type": "orderedList", "attrs": {"start": 1}, "content": [
+        {"type": "listItem", "content": [p("top"), {"type": "orderedList", "attrs": {"start": 5}, "content": [
+            {"type": "listItem", "content": [p("five")]}, {"type": "listItem", "content": [p("six")]}
+        ]}]}
+    ]}]}});
+    let r = chaapa_core::docx_to_json(&chaapa_core::json_to_docx(&doc).unwrap()).unwrap();
+    let starts: Vec<i64> = find(&r["doc"], "orderedList").iter().map(|l| l["attrs"]["start"].as_i64().unwrap()).collect();
+    assert_eq!(starts, [1, 5]);
+}
+
+#[test]
+fn deleting_another_authors_insertion_keeps_both_changes() {
+    let body = r#"<w:p><w:ins w:id="1" w:author="Ann"><w:del w:id="2" w:author="Bob"><w:r><w:delText>gone</w:delText></w:r></w:del><w:r><w:t>kept</w:t></w:r></w:ins></w:p>"#;
+    let r = chaapa_core::docx_to_json(&docx(body, None)).unwrap();
+    let check = |doc: &Value| {
+        let nodes = doc["content"][0]["content"].as_array().unwrap();
+        assert_eq!(nodes[0]["text"], "gone");
+        assert!(has_mark(&nodes[0], "insertion") && has_mark(&nodes[0], "deletion"));
+        assert_eq!(nodes[1]["text"], "kept");
+        assert!(has_mark(&nodes[1], "insertion") && !has_mark(&nodes[1], "deletion"));
+    };
+    check(&r["doc"]);
+    check(&chaapa_core::docx_to_json(&chaapa_core::json_to_docx(&r).unwrap()).unwrap()["doc"]);
+}
