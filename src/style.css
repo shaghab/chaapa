@@ -230,6 +230,13 @@ button { font: inherit; color: inherit; }
   background: var(--workspace);
   box-shadow: inset 0 7px 6px -6px rgba(0,0,0,.22), inset 0 -7px 6px -6px rgba(0,0,0,.22);
 }
+/* A cut inside a table cell: white over both margins, the page gap on top. */
+.ProseMirror .page-spacer.cell .page-gap { z-index: 1; }
+.ProseMirror .page-spacer.cell .cell-cover {
+  position: absolute; z-index: 1; bottom: 0; height: calc(var(--mb) + var(--top) + var(--gap));
+  left: calc(-1 * var(--m-left) - var(--indent, 0px)); width: var(--page-w); background: #fff;
+}
+.ProseMirror .page-spacer.cell .cell-pre, .ProseMirror .page-spacer.cell .cell-post { display: none; }
 .ProseMirror .search-match { background: #fff59d; }
 .ProseMirror .search-match.current { background: #ff9632; }
 .ProseMirror ::selection { background: #b4d3f5; }
@@ -266,7 +273,7 @@ button { font: inherit; color: inherit; }
 .ProseMirror .wrap-behind { opacity: .85; }
 
 /* Headers, footers and footnote areas, drawn over each page */
-#page-layer { position: absolute; inset: 0; pointer-events: none; }
+#page-layer { position: absolute; inset: 0; pointer-events: none; z-index: 2; }
 #page-layer > * { position: absolute; pointer-events: auto; }
 #page-layer .hf { min-height: 1.3em; opacity: .55; cursor: default; --lm: 1; }
 #page-layer .hf p { padding-bottom: 0; }
@@ -369,6 +376,15 @@ button { font: inherit; color: inherit; }
   #paper.hf-editing #editor { opacity: 1; }
   .ProseMirror .page-spacer { height: var(--top) !important; break-before: page; }
   .ProseMirror .page-gap { display: none; }
+  .ProseMirror .page-spacer.cell { height: auto !important; break-before: auto; }
+  .ProseMirror .page-spacer.cell .cell-cover { display: none; }
+  .ProseMirror .page-spacer.cell .cell-pre { display: block; position: relative; height: var(--pre); }
+  .ProseMirror .page-spacer.cell .cell-post { display: block; position: relative; height: var(--top); break-before: page; }
+  .ProseMirror .page-spacer.cell .cell-pre::after, .ProseMirror .page-spacer.cell .cell-post::after {
+    content: ''; position: absolute; z-index: 1; left: calc(-1 * var(--m-left) - var(--indent, 0px)); width: var(--page-w); background: #fff;
+  }
+  .ProseMirror .page-spacer.cell .cell-pre::after { bottom: -48px; height: calc(var(--mb) + 48px); }
+  .ProseMirror .page-spacer.cell .cell-post::after { top: 0; bottom: 0; }
   /* A table's shared row border would also be drawn at the top of the next sheet. */
   .ProseMirror tr.page-spacer td::before { content: ''; position: absolute; left: -2px; right: -2px; top: -2px; height: 3px; background: #fff; }
   .ProseMirror .page-break { border: 0; margin: 0; height: 0; }
