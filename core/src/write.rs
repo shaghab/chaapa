@@ -83,6 +83,9 @@ struct Writer {
     para_prefix: Option<String>,
     /// A w:sectPr for the next paragraph written (the last of its section).
     sect_ppr: Option<String>,
+    /// Where the current section's text starts in `body`: a floating box is put back
+    /// only into a paragraph of its own section.
+    region_start: usize,
     /// Comment id -> (number, first node, last node) by node address.
     comment_ids: HashMap<String, (u32, usize, usize)>,
     change_id: u32,
@@ -109,6 +112,7 @@ pub fn write_docx(doc: &Value, page: &PageSetup) -> Result<Vec<u8>, String> {
         note_rels: Vec::new(),
         para_prefix: None,
         sect_ppr: None,
+        region_start: 0,
         comment_ids: HashMap::new(),
         change_id: 0,
         parts: Vec::new(),
@@ -167,6 +171,7 @@ pub fn write_docx(doc: &Value, page: &PageSetup) -> Result<Vec<u8>, String> {
         w.text_width = (((text - r.space * (cols - 1.0)) / cols) * 1440.0).max(1440.0);
         let sect = sect_pr(r, &refs[i]);
         let last = i + 1 == n;
+        w.region_start = w.body.len();
         for (k, b) in r.blocks.iter().enumerate() {
             // The section's properties ride on its last paragraph when there is one.
             // (Not on an empty one: reading drops a paragraph that only ends a section.)
@@ -386,9 +391,11 @@ impl Writer {
     /// Runs `f` with an empty body and the given rels; returns what it wrote.
     fn capture(&mut self, rels: Vec<Rel>, f: impl FnOnce(&mut Self)) -> (String, Vec<Rel>) {
         let body = std::mem::take(&mut self.body);
+        let start = std::mem::replace(&mut self.region_start, 0);
         let saved = std::mem::replace(&mut self.rels, rels);
         f(self);
         let rels = std::mem::replace(&mut self.rels, saved);
+        self.region_start = start;
         (std::mem::replace(&mut self.body, body), rels)
     }
 
@@ -442,7 +449,7 @@ impl Writer {
                 // A floating box goes back into the paragraph before it: reading took it out
                 // of that paragraph, and its offset is measured from the paragraph it is in.
                 let floating = matches!(b["attrs"]["wrap"].as_str(), Some("square" | "topBottom" | "behind" | "front"));
-                if floating && self.body.ends_with("</w:p>") && !self.body.ends_with("</w:sectPr></w:pPr></w:p>") {
+                if floating && self.body.len() > self.region_start && self.body.ends_with("</w:p>") {
                     self.body.truncate(self.body.len() - "</w:p>".len());
                 } else {
                     self.body.push_str("<w:p>");

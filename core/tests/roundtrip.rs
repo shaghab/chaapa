@@ -604,3 +604,21 @@ fn a_floating_text_box_stays_in_its_paragraph() {
     texts(&back["doc"]["content"][0], &mut t);
     assert_eq!(t, ["Anchor"]);
 }
+
+#[test]
+fn a_floating_text_box_that_starts_a_section_stays_in_it() {
+    let page = json!({"width": 8.5, "height": 11.0, "marginTop": 1.0, "marginRight": 1.0, "marginBottom": 1.0, "marginLeft": 1.0});
+    let mut next = page.clone();
+    next["start"] = json!("nextPage");
+    let p = |t: &str| json!({"type": "paragraph", "content": [{"type": "text", "text": t}]});
+    let fl = json!({"type": "textBox", "attrs": {"width": 150, "wrap": "square", "align": "left", "relX": "column", "posX": 0.0, "relY": "paragraph", "posY": 0.0}, "content": [p("Box")]});
+    let doc = json!({"type": "doc", "content": [
+        p("Before"), {"type": "sectionBreak", "attrs": next}, fl, p("After"),
+    ]});
+    let bytes = chaapa_core::json_to_docx(&json!({"doc": doc, "page": page})).unwrap();
+    let xml = part(&bytes, "word/document.xml");
+    // The box is drawn after the paragraph that ends the first section.
+    assert!(xml.find("<wp:anchor ").unwrap() > xml.find("</w:sectPr>").unwrap(), "{xml}");
+    let back = chaapa_core::docx_to_json(&bytes).unwrap();
+    assert_eq!(block_types(&back["doc"]), ["paragraph", "sectionBreak", "textBox", "paragraph"]);
+}
