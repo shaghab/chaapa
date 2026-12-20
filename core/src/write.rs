@@ -322,8 +322,8 @@ fn anchor_open(a: &Value, idx: u32, cx: i64, cy: i64) -> String {
         (rel.to_string(), inner)
     };
     let side = a["align"].as_str().filter(|al| matches!(*al, "right" | "center")).unwrap_or("left");
-    let (rx, hx) = axis("posX", "relX", "alignX", &["page", "margin", "column"], "column", &["left", "center", "right"], &format!("<wp:align>{side}</wp:align>"));
-    let (ry, vy) = axis("posY", "relY", "alignY", &["page", "margin", "paragraph"], "paragraph", &["top", "center", "bottom"], "<wp:posOffset>0</wp:posOffset>");
+    let (rx, hx) = axis("posX", "relX", "alignX", &["page", "margin", "column", "leftMargin", "rightMargin", "insideMargin", "outsideMargin"], "column", &["left", "center", "right"], &format!("<wp:align>{side}</wp:align>"));
+    let (ry, vy) = axis("posY", "relY", "alignY", &["page", "margin", "paragraph", "topMargin", "bottomMargin", "insideMargin", "outsideMargin"], "paragraph", &["top", "center", "bottom"], "<wp:posOffset>0</wp:posOffset>");
     let behind = a["wrap"] == "behind";
     format!(
         r#"<wp:anchor distT="0" distB="0" distL="114300" distR="114300" simplePos="0" relativeHeight="{}" behindDoc="{}" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="{rx}">{hx}</wp:positionH><wp:positionV relativeFrom="{ry}">{vy}</wp:positionV><wp:extent cx="{cx}" cy="{cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/>"#,

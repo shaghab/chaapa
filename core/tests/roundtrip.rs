@@ -576,6 +576,14 @@ fn a_vml_text_box_keeps_its_place() {
 }
 
 #[test]
+fn a_vml_box_placed_from_a_margin_area_keeps_its_reference() {
+    let body = r#"<w:p><w:r><w:pict><v:shape xmlns:v="urn:schemas-microsoft-com:vml" style="position:absolute;margin-left:0;margin-top:0;width:50pt;height:50pt;z-index:2;mso-position-horizontal-relative:right-margin-area;mso-position-vertical-relative:bottom-margin-area"><v:textbox><w:txbxContent><w:p><w:r><w:t>Note</w:t></w:r></w:p></w:txbxContent></v:textbox></v:shape></w:pict></w:r></w:p>"#;
+    let r = chaapa_core::docx_to_json(&docx(body, None)).unwrap();
+    let a = &find(&r["doc"], "textBox")[0]["attrs"];
+    assert_eq!((a["relX"].as_str(), a["relY"].as_str()), (Some("rightMargin"), Some("bottomMargin")), "{a}");
+}
+
+#[test]
 fn a_floating_text_box_stays_in_its_paragraph() {
     let page = json!({"width": 8.5, "height": 11.0, "marginTop": 1.0, "marginRight": 1.0, "marginBottom": 1.0, "marginLeft": 1.0});
     let p = |t: &str| json!({"type": "paragraph", "content": [{"type": "text", "text": t}]});
@@ -644,4 +652,21 @@ fn a_text_box_in_line_keeps_its_place_around_a_floating_picture() {
     let imgs = find(&back["doc"], "image");
     assert_eq!(imgs.len(), 1);
     assert_eq!(imgs[0]["attrs"]["wrap"], "behind");
+}
+
+#[test]
+fn a_drawing_placed_from_a_margin_area_keeps_its_reference() {
+    let page = json!({"width": 8.5, "height": 11.0, "marginTop": 1.0, "marginRight": 1.0, "marginBottom": 1.0, "marginLeft": 1.0});
+    let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    let doc = json!({"type": "doc", "content": [{"type": "paragraph", "content": [
+        {"type": "text", "text": "Text"},
+        {"type": "image", "attrs": {"src": png, "width": 40, "height": 20, "wrap": "front", "align": "left", "relX": "rightMargin", "posX": 0.0, "relY": "bottomMargin", "alignY": "center"}},
+    ]}]});
+    let bytes = chaapa_core::json_to_docx(&json!({"doc": doc, "page": page})).unwrap();
+    let xml = part(&bytes, "word/document.xml");
+    assert!(xml.contains(r#"<wp:positionH relativeFrom="rightMargin"><wp:posOffset>0</wp:posOffset>"#), "{xml}");
+    assert!(xml.contains(r#"<wp:positionV relativeFrom="bottomMargin"><wp:align>center</wp:align>"#), "{xml}");
+    let back = chaapa_core::docx_to_json(&bytes).unwrap();
+    let a = &find(&back["doc"], "image")[0]["attrs"];
+    assert_eq!((a["relX"].as_str(), a["posX"].as_f64(), a["relY"].as_str(), a["alignY"].as_str()), (Some("rightMargin"), Some(0.0), Some("bottomMargin"), Some("center")), "{a}");
 }

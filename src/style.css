@@ -290,6 +290,8 @@ button { font: inherit; color: inherit; }
 .ProseMirror .wrap-topBottom.align-left { margin-left: 0; }
 .ProseMirror .wrap-topBottom.align-right { margin-right: 0; }
 .ProseMirror .wrap-behind { opacity: .85; }
+/* A wrapped object keeps its size where it is placed, past its paragraph too. */
+.ProseMirror .wrap, .ProseMirror .wrap img, .ProseMirror .wrap > .text-box { max-width: none; }
 
 /* Headers, footers and footnote areas, drawn over each page */
 #page-layer { position: absolute; inset: 0; pointer-events: none; z-index: 2; }

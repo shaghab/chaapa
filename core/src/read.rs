@@ -1193,10 +1193,9 @@ fn anchor_position(anchor: &Node) -> Map<String, Value> {
     ] {
         let Some(p) = child(anchor, tag) else { continue };
         let rel = attr(&p, "relativeFrom").filter(|r| rels.contains(r)).unwrap_or(default_rel);
-        // The editor measures from the page, its margins, the column or the paragraph.
+        // The editor measures from the page, its margins, a margin's own area, the column
+        // or the paragraph; a character or line is taken as its column or paragraph.
         let rel = match rel {
-            "leftMargin" | "rightMargin" | "insideMargin" | "outsideMargin" if tag == "positionH" => "page",
-            "topMargin" | "bottomMargin" | "insideMargin" | "outsideMargin" => "page",
             "character" => "column",
             "line" => "paragraph",
             r => r,
@@ -1249,13 +1248,20 @@ fn vml_float(n: &Node) -> Option<Map<String, Value>> {
         _ => "front",
     };
     out.insert("wrap".into(), json!(wrap));
-    let rel = |k: &str, default: &str, page: &[&str]| match get(k).as_deref() {
-        Some(r) if page.contains(&r) => "page".to_string(),
+    // The same references as DrawingML's: a margin's own area keeps its name.
+    let rel = |k: &str, default: &str| match get(k).as_deref() {
+        Some("page") => "page".to_string(),
         Some("margin") => "margin".to_string(),
+        Some("left-margin-area") => "leftMargin".to_string(),
+        Some("right-margin-area") => "rightMargin".to_string(),
+        Some("top-margin-area") => "topMargin".to_string(),
+        Some("bottom-margin-area") => "bottomMargin".to_string(),
+        Some("inner-margin-area") => "insideMargin".to_string(),
+        Some("outer-margin-area") => "outsideMargin".to_string(),
         _ => default.to_string(),
     };
-    out.insert("relX".into(), json!(rel("mso-position-horizontal-relative", "column", &["page", "left-margin-area", "right-margin-area", "inner-margin-area", "outer-margin-area"])));
-    out.insert("relY".into(), json!(rel("mso-position-vertical-relative", "paragraph", &["page", "top-margin-area", "bottom-margin-area", "inner-margin-area", "outer-margin-area"])));
+    out.insert("relX".into(), json!(rel("mso-position-horizontal-relative", "column")));
+    out.insert("relY".into(), json!(rel("mso-position-vertical-relative", "paragraph")));
     match get("mso-position-horizontal").as_deref() {
         Some(al @ ("left" | "center" | "right")) => {
             out.insert("alignX".into(), json!(al));

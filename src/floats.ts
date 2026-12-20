@@ -92,9 +92,21 @@ export function setupFloats(ctx: FloatContext) {
       col = { x: c.x + parseFloat(cs.paddingLeft), w: c.w - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight) }
     } else if (inCols) col = { x: pr.x, w: pr.w }
     const along = (base: number, area: number, w: number, al: string | null) => (al === 'center' || al === 'middle' ? base + (area - w) / 2 : al === 'right' || al === 'bottom' ? base + area - w : base)
-    const hx = a.relX === 'page' ? { x: 0, w: g.width } : a.relX === 'margin' ? { x: g.marginLeft, w: g.width - g.marginLeft - g.marginRight } : col
+    // A margin's own area: the strip between the page edge and the text (inside and
+    // outside taken as left and right, top and bottom, without mirrored margins).
+    const hx =
+      a.relX === 'page' ? { x: 0, w: g.width }
+      : a.relX === 'margin' ? { x: g.marginLeft, w: g.width - g.marginLeft - g.marginRight }
+      : a.relX === 'leftMargin' || a.relX === 'insideMargin' ? { x: 0, w: g.marginLeft }
+      : a.relX === 'rightMargin' || a.relX === 'outsideMargin' ? { x: g.width - g.marginRight, w: g.marginRight }
+      : col
     const x = a.posX != null ? hx.x + a.posX : along(hx.x, hx.w, size.w, a.alignX ?? a.align)
-    const vy = a.relY === 'page' ? { y: g.top, h: g.height } : a.relY === 'margin' ? { y: g.top + g.marginTop, h: g.height - g.marginTop - g.marginBottom } : { y: pr.y, h: 0 }
+    const vy =
+      a.relY === 'page' ? { y: g.top, h: g.height }
+      : a.relY === 'margin' ? { y: g.top + g.marginTop, h: g.height - g.marginTop - g.marginBottom }
+      : a.relY === 'topMargin' || a.relY === 'insideMargin' ? { y: g.top, h: g.marginTop }
+      : a.relY === 'bottomMargin' || a.relY === 'outsideMargin' ? { y: g.top + g.height - g.marginBottom, h: g.marginBottom }
+      : { y: pr.y, h: 0 }
     const y = a.posY != null ? vy.y + a.posY : along(vy.y, vy.h, size.h, a.alignY)
     return { x, y, para, pr, size, page: i, baseX: hx.x, baseY: vy.y }
   }
@@ -119,7 +131,7 @@ export function setupFloats(ctx: FloatContext) {
         const cb = rect(o.box === o.outer ? t.para : o.outer)
         const inner = o.box === o.outer ? sel : `${sel} > .text-box`
         out += `${inner}{left:${(t.x - cb.x).toFixed(2)}px;top:${(t.y - cb.y).toFixed(2)}px}\n`
-      } else if (o.a.posX != null || o.a.posY != null || o.a.alignX || o.a.alignY || o.a.relX === 'page' || o.a.relY === 'page' || o.a.relY === 'margin') {
+      } else if (o.a.posX != null || o.a.posY != null || o.a.alignX || o.a.alignY || (o.a.relX && o.a.relX !== 'column') || (o.a.relY && o.a.relY !== 'paragraph')) {
         out += `${sel}{${floatMargins(o, t)}}\n`
       }
     }
@@ -131,14 +143,14 @@ export function setupFloats(ctx: FloatContext) {
     const cs = getComputedStyle(t.para)
     const left = t.pr.x + parseFloat(cs.paddingLeft || '0')
     const right = t.pr.x + t.pr.w - parseFloat(cs.paddingRight || '0')
-    const room = Math.max(0, right - left - t.size.w)
     // From where it would sit without the margin this sets: the line a picture
     // floats from, or the place a text box has in the text after its paragraph.
     const natural = rect(o.outer).y - parseFloat(getComputedStyle(o.outer).marginTop || '0')
     const top = Math.max(0, t.y - natural)
     const side = o.outer.classList.contains('align-right') ? 'right' : o.outer.classList.contains('align-center') || o.a.wrap === 'topBottom' ? 'center' : 'left'
-    if (side === 'right') return `margin-right:${Math.min(room, Math.max(0, right - (t.x + t.size.w))).toFixed(2)}px;margin-top:${top.toFixed(2)}px`
-    const ml = Math.min(room, Math.max(0, t.x - left)).toFixed(2)
+    // Sideways it may reach past the paragraph, into a margin or to the page's edge.
+    if (side === 'right') return `margin-right:${(right - (t.x + t.size.w)).toFixed(2)}px;margin-top:${top.toFixed(2)}px`
+    const ml = (t.x - left).toFixed(2)
     return side === 'center' ? `margin-left:${ml}px;margin-right:auto;margin-top:${top.toFixed(2)}px` : `margin-left:${ml}px;margin-top:${top.toFixed(2)}px`
   }
 
