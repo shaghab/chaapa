@@ -425,3 +425,13 @@ button { font: inherit; color: inherit; }
   .ProseMirror .page-spacer.cell { height: auto !important; }
   .ProseMirror .page-spacer.cell .cell-post { height: calc(var(--top) + var(--rep, 0px)); }
 }
+#page-layer .hf.editing[data-same]::after {
+  content: attr(data-same); position: absolute; right: -2px; top: calc(100% + 4px); font: 11px 'Segoe UI', sans-serif;
+  color: var(--brand); background: #e8eef7; border: 1px solid #9cbbe6; padding: 1px 6px; white-space: nowrap;
+}
+#page-layer .hf.footer.editing[data-same]::after { top: auto; bottom: calc(100% + 4px); }
+@media print { #page-layer .hf::after { display: none; } }
+#pagenum-dialog fieldset { border: 0; padding: 0; margin: 4px 0 0; display: grid; gap: 6px; }
+#pagenum-dialog .radio { display: flex; align-items: center; gap: 6px; }
+#pagenum-dialog .radio input[type='number'] { width: 70px; }
+.dialog select { height: 28px; border: 1px solid #c8c6c4; border-radius: 2px; padding: 0 4px; font: inherit; }

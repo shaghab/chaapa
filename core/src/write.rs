@@ -127,35 +127,45 @@ pub fn write_docx(doc: &Value, page: &PageSetup) -> Result<Vec<u8>, String> {
         }
     }
 
-    // Headers and footers go first so their parts get low numbers.
-    let mut refs = String::new();
-    for (key, tag, rel, ct) in [("headers", "header", REL_HEADER, "header+xml"), ("footers", "footer", REL_FOOTER, "footer+xml")] {
-        for kind in ["default", "first", "even"] {
-            let Some(part) = attrs[key].get(kind).filter(|p| p.is_object()) else { continue };
-            let (xml, rels) = w.capture(Vec::new(), |w| {
-                w.blocks(arr(part), ParaCtx::default(), 0);
-                if !w.body.ends_with("</w:p>") {
-                    w.body.push_str("<w:p/>");
+    let regions = regions(arr(doc), page, attrs);
+    // Headers and footers go first so their parts get low numbers. Each section
+    // writes its own; one without a kind is linked to the previous section's.
+    // They go on the first Word section of an editor section (a columns block
+    // in it is a Word section of its own, linked to the one before).
+    let mut refs: Vec<String> = Vec::new();
+    for r in &regions {
+        let mut out = String::new();
+        if r.first {
+            for (key, tag, rel, ct) in [("headers", "header", REL_HEADER, "header+xml"), ("footers", "footer", REL_FOOTER, "footer+xml")] {
+                for kind in ["default", "first", "even"] {
+                    let Some(part) = r.props[key].get(kind).filter(|p| p.is_object()) else { continue };
+                    let text = r.page.width - r.page.margin_left - r.page.margin_right;
+                    w.text_width = (text * 1440.0).max(1440.0);
+                    let (xml, rels) = w.capture(Vec::new(), |w| {
+                        w.blocks(arr(part), ParaCtx::default(), 0);
+                        if !w.body.ends_with("</w:p>") {
+                            w.body.push_str("<w:p/>");
+                        }
+                    });
+                    let root = if tag == "header" { "hdr" } else { "ftr" };
+                    let file = format!("{tag}{}.xml", w.parts.len() + 1);
+                    let xml = format!(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:{root} {NS}>{xml}</w:{root}>"#);
+                    let rid = w.rel(rel, file.clone(), false);
+                    let _ = write!(out, r#"<w:{tag}Reference w:type="{kind}" r:id="{rid}"/>"#);
+                    w.parts.push((file, ct, xml, rels));
                 }
-            });
-            let root = if tag == "header" { "hdr" } else { "ftr" };
-            let file = format!("{tag}{}.xml", w.parts.len() + 1);
-            let xml = format!(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:{root} {NS}>{xml}</w:{root}>"#);
-            let rid = w.rel(rel, file.clone(), false);
-            let _ = write!(refs, r#"<w:{tag}Reference w:type="{kind}" r:id="{rid}"/>"#);
-            w.parts.push((file, ct, xml, rels));
+            }
         }
+        refs.push(out);
     }
 
-    let title_pg = attrs["titlePage"].as_bool() == Some(true);
-    let regions = regions(arr(doc), page);
     let n = regions.len();
     for (i, r) in regions.iter().enumerate() {
         // In columns, a table or picture has one column's width.
         let text = r.page.width - r.page.margin_left - r.page.margin_right;
         let cols = f64::from(r.cols.max(1));
         w.text_width = (((text - r.space * (cols - 1.0)) / cols) * 1440.0).max(1440.0);
-        let sect = sect_pr(r, &refs, title_pg && i == 0);
+        let sect = sect_pr(r, &refs[i]);
         let last = i + 1 == n;
         for (k, b) in r.blocks.iter().enumerate() {
             // The section's properties ride on its last paragraph when there is one.
@@ -234,30 +244,36 @@ struct Region<'a> {
     cols: u32,
     space: f64,
     continuous: bool,
+    /// The editor section's headers, footers and numbering (a section break's
+    /// attributes, or the document's for the last section)...
+    props: &'a Value,
+    /// ...which go on its first Word section only.
+    first: bool,
 }
 
 /// Splits the body into Word sections. Section breaks end one (and carry its
 /// page setup); a columns block is a section of its own, with continuous
 /// breaks around it. The last section takes the document's page setup.
-fn regions<'a>(blocks: &'a [Value], last_page: &PageSetup) -> Vec<Region<'a>> {
-    // Groups between explicit section breaks: (blocks, page, starts continuous).
-    let mut groups: Vec<(Vec<&Value>, PageSetup, bool)> = vec![(Vec::new(), last_page.clone(), false)];
+fn regions<'a>(blocks: &'a [Value], last_page: &PageSetup, last_props: &'a Value) -> Vec<Region<'a>> {
+    // Groups between explicit section breaks: (blocks, page, starts continuous, props).
+    let mut groups: Vec<(Vec<&Value>, PageSetup, bool, &Value)> = vec![(Vec::new(), last_page.clone(), false, last_props)];
     for b in blocks {
         if b["type"] == "sectionBreak" {
             let g = groups.last_mut().unwrap();
             g.1 = PageSetup::from_json(&b["attrs"]);
-            groups.push((Vec::new(), last_page.clone(), b["attrs"]["start"] == "continuous"));
+            g.3 = &b["attrs"];
+            groups.push((Vec::new(), last_page.clone(), b["attrs"]["start"] == "continuous", last_props));
         } else {
             groups.last_mut().unwrap().0.push(b);
         }
     }
     let mut out = Vec::new();
-    for (blocks, page, continuous) in groups {
+    for (blocks, page, continuous, props) in groups {
         let first = out.len();
         let mut plain: Vec<&Value> = Vec::new();
         let flush = |plain: &mut Vec<&'a Value>, out: &mut Vec<Region<'a>>| {
             if !plain.is_empty() {
-                out.push(Region { blocks: std::mem::take(plain), page: page.clone(), cols: 1, space: 0.5, continuous: true });
+                out.push(Region { blocks: std::mem::take(plain), page: page.clone(), cols: 1, space: 0.5, continuous: true, props, first: false });
             }
         };
         for b in blocks {
@@ -270,6 +286,8 @@ fn regions<'a>(blocks: &'a [Value], last_page: &PageSetup) -> Vec<Region<'a>> {
                     cols: a["count"].as_u64().unwrap_or(2).clamp(1, 6) as u32,
                     space: a["space"].as_f64().filter(|s| *s >= 0.0).unwrap_or(0.5),
                     continuous: true,
+                    props,
+                    first: false,
                 });
             } else {
                 plain.push(b);
@@ -277,9 +295,10 @@ fn regions<'a>(blocks: &'a [Value], last_page: &PageSetup) -> Vec<Region<'a>> {
         }
         flush(&mut plain, &mut out);
         if out.len() == first {
-            out.push(Region { blocks: Vec::new(), page: page.clone(), cols: 1, space: 0.5, continuous: true });
+            out.push(Region { blocks: Vec::new(), page: page.clone(), cols: 1, space: 0.5, continuous: true, props, first: false });
         }
         out[first].continuous = continuous;
+        out[first].first = true;
     }
     out
 }
@@ -288,12 +307,30 @@ fn carries_sect(b: &Value) -> bool {
     matches!(b["type"].as_str(), Some("paragraph" | "heading")) && !arr(b).is_empty()
 }
 
-fn sect_pr(r: &Region, refs: &str, title_pg: bool) -> String {
+fn sect_pr(r: &Region, refs: &str) -> String {
     let p = &r.page;
     let tw = |inch: f64| (inch * 1440.0).round() as i64;
     let cols = if r.cols > 1 { format!(r#"<w:cols w:num="{}" w:space="{}"/>"#, r.cols, tw(r.space)) } else { r#"<w:cols w:space="720"/>"#.to_string() };
+    // Different First Page and a numbering restart belong to the section's first page.
+    let title_pg = r.first && r.props["titlePage"].as_bool() == Some(true);
+    // The number format is not passed on to the next Word section, so each one states it.
+    let mut pg = String::new();
+    {
+        let start = r.props["pageStart"].as_i64().filter(|n| r.first && (0..=99999).contains(n));
+        let fmt = r.props["pageFormat"].as_str().filter(|f| matches!(*f, "lowerRoman" | "upperRoman" | "lowerLetter" | "upperLetter"));
+        if start.is_some() || fmt.is_some() {
+            pg.push_str("<w:pgNumType");
+            if let Some(f) = fmt {
+                let _ = write!(pg, r#" w:fmt="{f}""#);
+            }
+            if let Some(n) = start {
+                let _ = write!(pg, r#" w:start="{n}""#);
+            }
+            pg.push_str("/>");
+        }
+    }
     format!(
-        r#"<w:sectPr>{refs}{}<w:pgSz w:w="{}" w:h="{}"{}/><w:pgMar w:top="{}" w:right="{}" w:bottom="{}" w:left="{}" w:header="720" w:footer="720" w:gutter="0"/>{cols}{}</w:sectPr>"#,
+        r#"<w:sectPr>{refs}{}<w:pgSz w:w="{}" w:h="{}"{}/><w:pgMar w:top="{}" w:right="{}" w:bottom="{}" w:left="{}" w:header="720" w:footer="720" w:gutter="0"/>{pg}{cols}{}</w:sectPr>"#,
         if r.continuous { r#"<w:type w:val="continuous"/>"# } else { "" },
         tw(p.width),
         tw(p.height),

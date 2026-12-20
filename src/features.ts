@@ -24,6 +24,9 @@ export const WordDocument = Document.extend({
       headers: { default: null },
       footers: { default: null },
       titlePage: { default: false },
+      // The last section's page numbering (SectionHF); earlier sections keep theirs on their breaks.
+      pageStart: { default: null },
+      pageFormat: { default: null },
       evenOdd: { default: false },
       comments: { default: null },
     }

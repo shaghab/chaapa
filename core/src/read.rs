@@ -208,6 +208,9 @@ pub(crate) struct Sect {
     start: &'static str,
     title_page: bool,
     refs: Vec<(bool, String, String)>,
+    /// w:pgNumType: numbering restarts at this number, in this format.
+    pg_start: Option<i64>,
+    pg_fmt: Option<String>,
 }
 
 fn read_sect(sect: &Node, defaults: &PageSetup) -> Sect {
@@ -230,7 +233,14 @@ fn read_sect(sect: &Node, defaults: &PageSetup) -> Sect {
         .filter(|n| n.is_element() && matches!(name(n), "headerReference" | "footerReference"))
         .filter_map(|r| Some((name(&r) == "headerReference", attr(&r, "type").unwrap_or("default").to_string(), attr(&r, "id")?.to_string())))
         .collect();
-    Sect { page, cols: cols.clamp(1, 6), space, start, title_page: flag(sect, "titlePg") == Some(true), refs }
+    let pg = child(sect, "pgNumType");
+    let pg_start = pg.as_ref().and_then(|p| num(attr(p, "start"))).map(|n| n.round() as i64).filter(|n| (0..=99999).contains(n));
+    let pg_fmt = pg
+        .as_ref()
+        .and_then(|p| attr(p, "fmt"))
+        .filter(|f| matches!(*f, "lowerRoman" | "upperRoman" | "lowerLetter" | "upperLetter"))
+        .map(str::to_string);
+    Sect { page, cols: cols.clamp(1, 6), space, start, title_page: flag(sect, "titlePg") == Some(true), refs, pg_start, pg_fmt }
 }
 
 fn page_attrs(p: &PageSetup) -> Value {
@@ -250,8 +260,60 @@ fn same_page(a: &PageSetup, b: &PageSetup) -> bool {
 /// `sectionBreak` (holding the page setup of the section it ends and how the
 /// next one starts) between sections, and a `columns` block around the content
 /// of each section with more than one column.
-fn build_sections(content: Vec<Value>, mut sects: Vec<Sect>, last: Sect) -> Vec<Value> {
+/// The editor's attributes for a section's own headers, footers and numbering
+/// (`hf` holds the header and footer parts each of its references reads as).
+fn section_props(s: &Sect, hf: &HashMap<String, Value>) -> Map<String, Value> {
+    let mut headers = Map::new();
+    let mut footers = Map::new();
+    for (header, kind, id) in &s.refs {
+        let Some(part) = hf.get(id) else { continue };
+        if !matches!(kind.as_str(), "default" | "first" | "even") {
+            continue;
+        }
+        (if *header { &mut headers } else { &mut footers }).insert(kind.clone(), part.clone());
+    }
+    let mut out = Map::new();
+    if !headers.is_empty() {
+        out.insert("headers".into(), Value::Object(headers));
+    }
+    if !footers.is_empty() {
+        out.insert("footers".into(), Value::Object(footers));
+    }
+    if s.title_page {
+        out.insert("titlePage".into(), json!(true));
+    }
+    if let Some(n) = s.pg_start {
+        out.insert("pageStart".into(), json!(n));
+    }
+    if let Some(f) = &s.pg_fmt {
+        out.insert("pageFormat".into(), json!(f));
+    }
+    out
+}
+
+/// Word sections the editor keeps as one (a columns block and its neighbours)
+/// show the headers of the first of them; later ones only add kinds it lacks.
+fn merge_props(into: &mut Option<Map<String, Value>>, next: Map<String, Value>) {
+    let Some(cur) = into else {
+        *into = Some(next);
+        return;
+    };
+    for key in ["headers", "footers"] {
+        let Some(add) = next.get(key).and_then(|v| v.as_object()) else { continue };
+        let map = cur.entry(key).or_insert_with(|| json!({}));
+        if let Some(m) = map.as_object_mut() {
+            for (k, v) in add {
+                m.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+        }
+    }
+}
+
+/// Body blocks with Word's sections made into section breaks and columns blocks;
+/// also the last section's headers, footers and numbering, for the document.
+fn build_sections(content: Vec<Value>, mut sects: Vec<Sect>, last: Sect, hf: &HashMap<String, Value>) -> (Vec<Value>, Map<String, Value>) {
     sects.push(last);
+    let mut pending: Option<Map<String, Value>> = None;
     let mut groups: Vec<Vec<Value>> = vec![Vec::new()];
     for b in content {
         if b["type"] == "__section" {
@@ -265,10 +327,14 @@ fn build_sections(content: Vec<Value>, mut sects: Vec<Sect>, last: Sect) -> Vec<
         let s = &sects[i.min(sects.len() - 1)];
         if i > 0 {
             let prev = &sects[i - 1];
+            merge_props(&mut pending, section_props(prev, hf));
             let implied = s.start == "continuous" && same_page(&prev.page, &s.page) && (prev.cols > 1 || s.cols > 1);
             if !implied {
                 let mut a = page_attrs(&prev.page);
                 a["start"] = json!(s.start);
+                for (k, v) in pending.take().unwrap_or_default() {
+                    a[k] = v;
+                }
                 out.push(json!({"type": "sectionBreak", "attrs": a}));
             }
         }
@@ -278,7 +344,8 @@ fn build_sections(content: Vec<Value>, mut sects: Vec<Sect>, last: Sect) -> Vec<
             out.extend(blocks);
         }
     }
-    out
+    merge_props(&mut pending, section_props(sects.last().unwrap(), hf));
+    (out, pending.unwrap_or_default())
 }
 
 pub struct Imported {
@@ -388,41 +455,26 @@ pub fn read_docx(bytes: &[u8]) -> Result<Imported, String> {
     let content = ctx.body_blocks(&body);
     let last = sect.as_ref().map(|s| read_sect(s, &page)).unwrap_or_else(|| read_sect(&body, &page));
     let sects = ctx.sections.take();
-    // A section without header references inherits the previous section's;
-    // the editor has one set, so take what the last section ends up with.
-    let mut refs: Vec<(bool, String, String)> = Vec::new();
+    // Each header and footer part, read once, at the width of the first section that uses it.
+    // (A section without a reference of a kind shows the previous section's: linked.)
+    let mut hf: HashMap<String, Value> = HashMap::new();
     for s in sects.iter().chain(std::iter::once(&last)) {
-        for r in &s.refs {
-            refs.retain(|o| (o.0, &o.1) != (r.0, &r.1));
-            refs.push(r.clone());
+        for (_, _, id) in &s.refs {
+            if hf.contains_key(id) {
+                continue;
+            }
+            let Some(rel) = doc_rels.get(id) else { continue };
+            ctx.text_width.set(width_of(&s.page));
+            if let Some(blocks) = ctx.read_part_blocks(&rel.target) {
+                hf.insert(id.clone(), json!({"type": "doc", "content": blocks}));
+            }
         }
     }
-    let title_page = sects.first().unwrap_or(&last).title_page;
-    let mut content = build_sections(content, sects, last);
+    let (mut content, mut attrs) = build_sections(content, sects, last, &hf);
     if content.is_empty() {
         content.push(json!({"type": "paragraph"}));
     }
 
-    let mut headers = Map::new();
-    let mut footers = Map::new();
-    for (header, kind, id) in refs {
-        let which = if header { &mut headers } else { &mut footers };
-        let Some(rel) = doc_rels.get(&id) else { continue };
-        if let Some(blocks) = ctx.read_part_blocks(&rel.target) {
-            which.insert(kind, json!({"type": "doc", "content": blocks}));
-        }
-    }
-
-    let mut attrs = Map::new();
-    if !headers.is_empty() {
-        attrs.insert("headers".into(), Value::Object(headers));
-    }
-    if !footers.is_empty() {
-        attrs.insert("footers".into(), Value::Object(footers));
-    }
-    if title_page {
-        attrs.insert("titlePage".into(), json!(true));
-    }
     if even_odd {
         attrs.insert("evenOdd".into(), json!(true));
     }

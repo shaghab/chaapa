@@ -170,6 +170,7 @@
               <button class="big" data-cmd="header" title="Edit the header (or double-click the top of a page)"><i data-lucide="panel-top"></i><span>Header</span></button>
               <button class="big" data-cmd="footer" title="Edit the footer (or double-click the bottom of a page)"><i data-lucide="panel-bottom"></i><span>Footer</span></button>
               <button class="big" data-cmd="pageNumber" title="Add page numbers to the footer"><i data-lucide="hash"></i><span>Page Number</span></button>
+              <button class="big" data-cmd="formatPageNumbers" title="Format Page Numbers: number style, and where this section's numbering starts"><i data-lucide="list-ordered"></i><span>Format Numbers</span></button>
             </div>
             <div class="group-label">Header &amp; Footer</div>
           </div>
@@ -329,6 +330,7 @@
             <div class="group-body">
               <button class="big" data-cmd="pageNumber" title="Insert the page number"><i data-lucide="hash"></i><span>Page Number</span></button>
               <button class="big" data-cmd="pageXofY" title="Insert Page X of Y"><i data-lucide="file-digit"></i><span>Page X of Y</span></button>
+              <button class="big" data-cmd="formatPageNumbers" title="Format Page Numbers: number style, and where this section's numbering starts"><i data-lucide="list-ordered"></i><span>Format Numbers</span></button>
               <button class="big" data-cmd="date" title="Insert today's date"><i data-lucide="calendar"></i><span>Date</span></button>
               <button class="big" data-cmd="image" title="Insert Picture"><i data-lucide="image"></i><span>Pictures</span></button>
             </div>
@@ -338,6 +340,7 @@
             <div class="group-body stack">
               <button data-cmd="gotoHeader"><i data-lucide="panel-top"></i><span>Go to Header</span></button>
               <button data-cmd="gotoFooter"><i data-lucide="panel-bottom"></i><span>Go to Footer</span></button>
+              <button class="check" data-cmd="linkPrev" title="Link to Previous: show the previous section's header or footer here"><span class="box"></span><span>Link to Previous</span></button>
             </div>
             <div class="group-label">Navigation</div>
           </div>
@@ -449,6 +452,28 @@
             <span class="grow"></span>
             <button type="submit" class="primary">OK</button>
             <button type="button" id="link-cancel">Cancel</button>
+          </div>
+        </form>
+        <form id="pagenum-dialog" class="dialog" hidden>
+          <h3>Page Number Format</h3>
+          <label>Number format
+            <select id="pagenum-format">
+              <option value="decimal">1, 2, 3, ...</option>
+              <option value="lowerRoman">i, ii, iii, ...</option>
+              <option value="upperRoman">I, II, III, ...</option>
+              <option value="lowerLetter">a, b, c, ...</option>
+              <option value="upperLetter">A, B, C, ...</option>
+            </select>
+          </label>
+          <fieldset>
+            <legend>Page numbering</legend>
+            <label class="radio"><input type="radio" name="pagenum-start" value="continue" id="pagenum-continue" />Continue from previous section</label>
+            <label class="radio"><input type="radio" name="pagenum-start" value="at" id="pagenum-at" />Start at <input type="number" id="pagenum-start" min="0" max="9999" value="1" /></label>
+          </fieldset>
+          <div class="dialog-buttons">
+            <span class="grow"></span>
+            <button type="submit" class="primary">OK</button>
+            <button type="button" id="pagenum-cancel">Cancel</button>
           </div>
         </form>
       </div>

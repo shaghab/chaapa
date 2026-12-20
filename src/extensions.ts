@@ -1,5 +1,5 @@
 import { Extension, Node, mergeAttributes } from '@tiptap/core'
-import { Plugin, PluginKey, EditorState } from '@tiptap/pm/state'
+import { Plugin, PluginKey, EditorState, type Transaction } from '@tiptap/pm/state'
 import { Decoration, DecorationSet, EditorView } from '@tiptap/pm/view'
 import type { Node as PMNode } from '@tiptap/pm/model'
 import { TableCell, TableRow } from '@tiptap/extension-table'
@@ -179,6 +179,22 @@ export const SectionBreak = Node.create({
       parseHTML: (el: HTMLElement) => (el.getAttribute('data-start') === 'continuous' ? 'continuous' : 'nextPage'),
       renderHTML: (a: any) => ({ 'data-start': a.start }),
     }
+    // The headers, footers and page numbering of the section it ends (see SectionHF).
+    for (const k of HF_KEYS) {
+      attrs[k] = {
+        default: HF_DEFAULTS[k],
+        parseHTML: (el: HTMLElement) => {
+          const v = el.getAttribute(`data-${k}`)
+          if (v === null) return HF_DEFAULTS[k]
+          try {
+            return JSON.parse(v)
+          } catch {
+            return HF_DEFAULTS[k]
+          }
+        },
+        renderHTML: (a: any) => (a[k] === HF_DEFAULTS[k] ? {} : { [`data-${k}`]: JSON.stringify(a[k]) }),
+      }
+    }
     return attrs
   },
   parseHTML: () => [{ tag: 'div[data-section-break]' }],
@@ -227,6 +243,71 @@ export interface Section {
 
 export const pageOfAttrs = (a: Record<string, any>): PageProps =>
   Object.fromEntries(PAGE_KEYS.map((k) => [k, Number.isFinite(a[k]) && (a[k] > 0 || k.startsWith('margin')) ? a[k] : PAGE_DEFAULTS[k]])) as unknown as PageProps
+
+/**
+ * A section's own headers, footers and page numbering. A header or footer kind
+ * ('default', 'first', 'even') missing from the map is linked to the previous
+ * section's, as in Word. Section breaks carry these for the section they end;
+ * the document's attributes hold the last section's.
+ */
+export interface SectionHF {
+  headers: Record<string, any> | null
+  footers: Record<string, any> | null
+  titlePage: boolean
+  /** Page numbering restarts at this number; null continues from the previous section. */
+  pageStart: number | null
+  /** decimal, lowerRoman, upperRoman, lowerLetter or upperLetter; null is decimal. */
+  pageFormat: string | null
+}
+export const HF_KEYS = ['headers', 'footers', 'titlePage', 'pageStart', 'pageFormat'] as const
+export const HF_DEFAULTS: SectionHF = { headers: null, footers: null, titlePage: false, pageStart: null, pageFormat: null }
+
+/** Section k's headers, footers and numbering (k as in sectionsOf). */
+export function sectionHF(doc: PMNode, k: number): SectionHF {
+  const secs = sectionsOf(doc, PAGE_DEFAULTS as PageProps)
+  const at = secs[Math.min(k, secs.length - 1)].breakPos
+  const a = at === null ? doc.attrs : doc.nodeAt(at)?.attrs ?? {}
+  return Object.fromEntries(HF_KEYS.map((key) => [key, a[key] ?? HF_DEFAULTS[key]])) as unknown as SectionHF
+}
+
+/** Changes section k's headers, footers or numbering. */
+export function setSectionHF(tr: Transaction, k: number, patch: Partial<SectionHF>): Transaction {
+  const secs = sectionsOf(tr.doc, PAGE_DEFAULTS as PageProps)
+  const at = secs[Math.min(k, secs.length - 1)].breakPos
+  for (const [key, value] of Object.entries(patch)) {
+    if (at === null) tr.setDocAttribute(key, value)
+    else tr.setNodeAttribute(at, key, value)
+  }
+  return tr
+}
+
+/** A page number written in a section's format. */
+export function formatPageNumber(n: number, fmt: string | null): string {
+  const letters = (k: number) => {
+    // Word: a..z, then aa..zz, then aaa...
+    const c = String.fromCharCode(97 + ((k - 1) % 26))
+    return c.repeat(Math.floor((k - 1) / 26) + 1)
+  }
+  const roman = (k: number) => {
+    const t: [number, string][] = [[1000, 'm'], [900, 'cm'], [500, 'd'], [400, 'cd'], [100, 'c'], [90, 'xc'], [50, 'l'], [40, 'xl'], [10, 'x'], [9, 'ix'], [5, 'v'], [4, 'iv'], [1, 'i']]
+    let out = ''
+    for (const [v, r] of t) while (k >= v) (out += r), (k -= v)
+    return out
+  }
+  if (n < 1 && fmt && fmt !== 'decimal') return String(n)
+  switch (fmt) {
+    case 'lowerRoman':
+      return roman(n)
+    case 'upperRoman':
+      return roman(n).toUpperCase()
+    case 'lowerLetter':
+      return letters(n)
+    case 'upperLetter':
+      return letters(n).toUpperCase()
+    default:
+      return String(n)
+  }
+}
 
 /** The document's sections, in order: each ends at a top-level section break, the last one at the end (with `last` as its page setup). */
 export function sectionsOf(doc: PMNode, last: PageProps): Section[] {
@@ -314,6 +395,8 @@ export interface PageInfo {
   notes: number[][]
   /** Each page's size and margins (px), and how far down the paper it starts, gaps left out. */
   geoms: (PageGeometry & { top: number })[]
+  /** The section (as in sectionsOf) each page starts in: its headers and numbering apply. */
+  secs: number[]
 }
 
 /** Where a document's pages differ in width, size or side margins. */
@@ -572,6 +655,7 @@ function layout(view: EditorView, lastPage: PageProps, zoom: number, notes: Note
   let cur = secG
   let contentH = cur.height - cur.marginTop - cur.marginBottom
   const pages: PageGeometry[] = [cur]
+  const pageSecs: number[] = [0]
   const wanted: Spacer[] = []
   const pageNotes: number[][] = [[]]
   let pageStart = 0
@@ -586,6 +670,7 @@ function layout(view: EditorView, lastPage: PageProps, zoom: number, notes: Note
     page: named && s.kind === 'block' && !s.cell ? pageName({ width: next.width / 96, height: next.height / 96 }) : undefined,
   })
   const startPage = (next: PageGeometry) => {
+    pageSecs.push(sec)
     cur = next
     contentH = cur.height - cur.marginTop - cur.marginBottom
     noteH = 0
@@ -1014,7 +1099,7 @@ function layout(view: EditorView, lastPage: PageProps, zoom: number, notes: Note
     y += g.height
     return out
   })
-  onLayout({ pages: pages.length, notes: pageNotes, geoms })
+  onLayout({ pages: pages.length, notes: pageNotes, geoms, secs: pageSecs })
   if (sig === pageKey.getState(view.state)?.sig) return false
   const decos = wanted.map((w) =>
     Decoration.widget(w.pos, () => spacerDom(w), {

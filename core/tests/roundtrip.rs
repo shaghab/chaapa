@@ -411,3 +411,111 @@ fn tables_in_columns_get_one_columns_width() {
     // One column of 6.5" text with a 0.5" gap is 3" (288 px).
     assert!(total > 0.0 && total <= 289.0, "table is {total}px wide");
 }
+
+fn part(bytes: &[u8], name: &str) -> String {
+    use std::io::Read;
+    let mut z = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+    let mut s = String::new();
+    z.by_name(name).unwrap().read_to_string(&mut s).unwrap();
+    s
+}
+
+#[test]
+fn each_section_keeps_its_headers_footers_and_numbering() {
+    let page = json!({"width": 8.5, "height": 11.0, "marginTop": 1.0, "marginRight": 1.0, "marginBottom": 1.0, "marginLeft": 1.0});
+    let p = |t: &str| json!({"type": "paragraph", "content": [{"type": "text", "text": t}]});
+    let hf = |t: &str| json!({"type": "doc", "content": [p(t)]});
+    let num = json!({"type": "doc", "content": [{"type": "paragraph", "content": [{"type": "field", "attrs": {"kind": "page"}}]}]});
+    let mut front = page.clone();
+    front["start"] = json!("nextPage");
+    front["headers"] = json!({"default": hf("Front matter")});
+    front["footers"] = json!({"default": num.clone()});
+    front["titlePage"] = json!(true);
+    front["pageStart"] = json!(1);
+    front["pageFormat"] = json!("lowerRoman");
+    let mut middle = page.clone();
+    middle["start"] = json!("nextPage");
+    // Linked: no headers or footers of its own; numbering goes on.
+    let doc = json!({"type": "doc", "attrs": {"headers": {"default": hf("Chapter"), "first": hf("")}, "pageStart": 1}, "content": [
+        p("Title"),
+        {"type": "columns", "attrs": {"count": 2, "space": 0.5}, "content": [p("two"), p("columns")]},
+        {"type": "sectionBreak", "attrs": front},
+        p("Middle"),
+        {"type": "sectionBreak", "attrs": middle},
+        p("Body"),
+    ]});
+    let bytes = chaapa_core::json_to_docx(&json!({"doc": doc, "page": page})).unwrap();
+
+    let xml = part(&bytes, "word/document.xml");
+    let sects: Vec<&str> = xml.split("<w:sectPr>").skip(1).map(|s| s.split("</w:sectPr>").next().unwrap()).collect();
+    // Front matter: before the columns, the columns block, then the middle and last sections.
+    assert_eq!(sects.len(), 4, "{xml}");
+    assert!(sects[0].contains("headerReference") && sects[0].contains("footerReference") && sects[0].contains("<w:titlePg/>"));
+    assert!(sects[0].contains(r#"<w:pgNumType w:fmt="lowerRoman" w:start="1"/>"#), "{}", sects[0]);
+    // The columns block is a Word section of its own, linked to the one before, in the same format.
+    assert!(!sects[1].contains("Reference") && !sects[1].contains("titlePg") && !sects[1].contains("w:start"), "{}", sects[1]);
+    assert!(sects[1].contains(r#"w:fmt="lowerRoman""#), "{}", sects[1]);
+    assert!(!sects[2].contains("Reference") && !sects[2].contains("pgNumType"), "{}", sects[2]);
+    assert_eq!(sects[3].matches("headerReference").count(), 2, "{}", sects[3]);
+    assert!(!sects[3].contains("footerReference") && sects[3].contains(r#"<w:pgNumType w:start="1"/>"#), "{}", sects[3]);
+
+    let back = chaapa_core::docx_to_json(&bytes).unwrap();
+    let d = &back["doc"];
+    assert_eq!(block_types(d), ["paragraph", "columns", "sectionBreak", "paragraph", "sectionBreak", "paragraph"]);
+    let a = &d["content"][2]["attrs"];
+    let mut t = Vec::new();
+    texts(&a["headers"]["default"], &mut t);
+    assert_eq!(t, ["Front matter"]);
+    assert_eq!(find(&a["footers"]["default"], "field").len(), 1);
+    assert_eq!(a["titlePage"], true);
+    assert_eq!(a["pageStart"], 1);
+    assert_eq!(a["pageFormat"], "lowerRoman");
+    let m = &d["content"][4]["attrs"];
+    assert!(m["headers"].is_null() && m["footers"].is_null() && m["pageStart"].is_null() && m["pageFormat"].is_null(), "{m}");
+    let mut t = Vec::new();
+    texts(&d["attrs"]["headers"]["default"], &mut t);
+    assert_eq!(t, ["Chapter"]);
+    // An emptied header of its own stays: it hides the previous section's.
+    assert!(d["attrs"]["headers"]["first"].is_object());
+    assert_eq!(d["attrs"]["pageStart"], 1);
+    assert!(d["attrs"]["footers"].is_null() && d["attrs"]["titlePage"].is_null());
+
+    // And again, unchanged.
+    let again = chaapa_core::docx_to_json(&chaapa_core::json_to_docx(&back).unwrap()).unwrap();
+    assert_eq!(again["doc"], back["doc"]);
+}
+
+#[test]
+fn a_word_section_without_references_is_linked() {
+    // Word: section 2 has no header of its own, so it shows section 1's.
+    let w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+    let body = format!(
+        r#"{}<w:p><w:pPr><w:sectPr><w:headerReference w:type="default" r:id="rH1"/><w:pgNumType w:start="3" w:fmt="upperLetter"/></w:sectPr></w:pPr></w:p>{}<w:sectPr/>"#,
+        para("One"),
+        para("Two")
+    );
+    use std::io::Write;
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let opt = zip::write::SimpleFileOptions::default();
+    let mut put = |name: &str, s: String| {
+        zip.start_file(name, opt).unwrap();
+        zip.write_all(s.as_bytes()).unwrap();
+    };
+    put("[Content_Types].xml", r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#.into());
+    put("_rels/.rels", r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#.into());
+    put("word/_rels/document.xml.rels", r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rH1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/></Relationships>"#.into());
+    put("word/header1.xml", format!(r#"<?xml version="1.0"?><w:hdr xmlns:w="{w}"><w:p><w:r><w:t>Shared</w:t></w:r></w:p></w:hdr>"#));
+    put("word/document.xml", format!(r#"<?xml version="1.0"?><w:document xmlns:w="{w}" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>{body}</w:body></w:document>"#));
+    let bytes = zip.finish().unwrap().into_inner();
+    let r = chaapa_core::docx_to_json(&bytes).unwrap();
+    let d = &r["doc"];
+    assert_eq!(block_types(d), ["paragraph", "sectionBreak", "paragraph"]);
+    let a = &d["content"][1]["attrs"];
+    let mut t = Vec::new();
+    texts(&a["headers"]["default"], &mut t);
+    assert_eq!(t, ["Shared"]);
+    assert_eq!(a["pageStart"], 3);
+    assert_eq!(a["pageFormat"], "upperLetter");
+    // The last section has none of its own: linked, and numbered on.
+    assert!(d["attrs"]["headers"].is_null() && d["attrs"]["pageStart"].is_null(), "{}", d["attrs"]);
+}

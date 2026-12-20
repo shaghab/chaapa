@@ -14,7 +14,7 @@ import { createIcons, icons } from './icons'
 import * as api from './api'
 import type { PageSetup } from './api'
 import {
-  ParagraphFormat, PageBreak, SectionBreak, Columns, ShadedTableCell, WordTableRow, Search, searchKey, createPagination, sectionsOf, sectionLook, pageName,
+  ParagraphFormat, PageBreak, SectionBreak, Columns, ShadedTableCell, WordTableRow, Search, searchKey, createPagination, sectionsOf, sectionLook, pageName, sectionHF, setSectionHF, HF_DEFAULTS,
   type SearchState, type PageProps, type SectionStart,
 } from './extensions'
 import {
@@ -497,7 +497,12 @@ function insertSectionBreak(start: SectionStart) {
     }
   }
   const schema = state.schema
-  tr.insert(at, schema.nodes.sectionBreak.create({ ...sec.page, start }))
+  // The first part keeps the section's own headers, footers and numbering; the
+  // new section after it is linked to them and numbered on, as in Word.
+  const k = sectionsOf(tr.doc, app.page).findIndex((s) => s.from === sec.from)
+  const own = sectionHF(tr.doc, Math.max(0, k))
+  tr.insert(at, schema.nodes.sectionBreak.create({ ...sec.page, start, ...own }))
+  setSectionHF(tr, Math.max(0, k) + 1, HF_DEFAULTS)
   const after = at + 1
   // Keep a paragraph to type in after the break.
   const next = tr.doc.resolve(after).nodeAfter
@@ -770,6 +775,11 @@ const commands: Record<string, () => unknown> = {
   evenOdd: () => toggleLayoutFlag('evenOdd'),
   gotoHeader: () => switchHF('header'),
   gotoFooter: () => switchHF('footer'),
+  linkPrev: () => {
+    const o = chrome.openHF()
+    if (o) chrome.setLinked(!o.linked)
+  },
+  formatPageNumbers: () => openPageNumberDialog(),
 
   // Review
   newComment: () => chrome.newComment(),
@@ -803,12 +813,24 @@ function insertPageNumber(ofTotal: boolean) {
   } else sub.chain().focus().insertContent(content).run()
 }
 
+/** The section whose headers and numbering the ribbon changes: the open header's, or the cursor's. */
+function hfSection() {
+  const o = chrome.openHF()
+  if (o) return o.sec
+  const all = sectionsOf(editor.state.doc, app.page)
+  const s = selectedSections()[0]
+  return Math.max(0, s ? all.findIndex((x) => x.from === s.from) : 0)
+}
+
 function toggleLayoutFlag(flag: 'titlePage' | 'evenOdd') {
   const open = chrome.current()
   const slot = open && (open.kind === 'header' || open.kind === 'footer') ? open.kind : null
   const page = open ? Number(open.host.dataset.page ?? 0) : 0
+  // Different First Page belongs to a section; Different Odd & Even to the document.
+  const sec = hfSection()
   chrome.close()
-  editor.view.dispatch(editor.state.tr.setDocAttribute(flag, !editor.state.doc.attrs[flag]))
+  if (flag === 'titlePage') editor.view.dispatch(setSectionHF(editor.state.tr, sec, { titlePage: !sectionHF(editor.state.doc, sec).titlePage }))
+  else editor.view.dispatch(editor.state.tr.setDocAttribute(flag, !editor.state.doc.attrs[flag]))
   if (slot) requestAnimationFrame(() => chrome.editHeaderFooter(slot, page))
 }
 
@@ -1147,6 +1169,8 @@ const linkUrl = $<HTMLInputElement>('#link-url')
 let linkRange: { from: number; to: number } | null = null
 
 function openLinkDialog() {
+  $('#link-dialog').hidden = false
+  $('#pagenum-dialog').hidden = true
   if (ed().isActive('link')) ed().chain().extendMarkRange('link').run()
   const { from, to } = ed().state.selection
   linkRange = { from, to }
@@ -1175,6 +1199,37 @@ $('#link-dialog').addEventListener('submit', (e) => {
   closeLinkDialog()
 })
 $('#link-cancel').addEventListener('click', closeLinkDialog)
+
+// ================================================================ page number format
+
+let pageNumSection = 0
+function openPageNumberDialog() {
+  pageNumSection = hfSection()
+  const p = sectionHF(editor.state.doc, pageNumSection)
+  $<HTMLSelectElement>('#pagenum-format').value = p.pageFormat ?? 'decimal'
+  $<HTMLInputElement>(p.pageStart == null ? '#pagenum-continue' : '#pagenum-at').checked = true
+  $<HTMLInputElement>('#pagenum-start').value = String(p.pageStart ?? 1)
+  $('#link-dialog').hidden = true
+  $('#pagenum-dialog').hidden = false
+  backdrop.hidden = false
+  $<HTMLSelectElement>('#pagenum-format').focus()
+}
+function closePageNumberDialog() {
+  backdrop.hidden = true
+  ed().commands.focus()
+}
+$('#pagenum-start').addEventListener('focus', () => ($<HTMLInputElement>('#pagenum-at').checked = true))
+$('#pagenum-dialog').addEventListener('submit', (e) => {
+  e.preventDefault()
+  const fmt = $<HTMLSelectElement>('#pagenum-format').value
+  const n = Math.round(Number($<HTMLInputElement>('#pagenum-start').value))
+  const start = $<HTMLInputElement>('#pagenum-at').checked && Number.isFinite(n) ? Math.max(0, Math.min(9999, n)) : null
+  const patch = { pageFormat: fmt === 'decimal' ? null : fmt, pageStart: start }
+  const now = sectionHF(editor.state.doc, pageNumSection)
+  if (now.pageFormat !== patch.pageFormat || now.pageStart !== patch.pageStart) editor.view.dispatch(setSectionHF(editor.state.tr, pageNumSection, patch))
+  closePageNumberDialog()
+})
+$('#pagenum-cancel').addEventListener('click', closePageNumberDialog)
 $('#link-remove').addEventListener('click', () => {
   ed().chain().focus().extendMarkRange('link').unsetLink().run()
   closeLinkDialog()
@@ -1364,7 +1419,10 @@ function updateUI() {
     $$('[data-img-align]').forEach((b) => b.classList.toggle('on', !!a.wrap && (a.align ?? 'left') === b.dataset.imgAlign))
   }
   contextualTab('hf', subKind === 'header' || subKind === 'footer', true)
-  $('[data-cmd="titlePage"]').classList.toggle('on', !!editor.state.doc.attrs.titlePage)
+  $('[data-cmd="titlePage"]').classList.toggle('on', sectionHF(editor.state.doc, hfSection()).titlePage)
+  const hf = chrome.openHF()
+  $('[data-cmd="linkPrev"]').classList.toggle('on', !!hf?.linked)
+  $<HTMLButtonElement>('[data-cmd="linkPrev"]').disabled = !hf || hf.sec === 0
   $('[data-cmd="evenOdd"]').classList.toggle('on', !!editor.state.doc.attrs.evenOdd)
   $('[data-cmd="trackChanges"]').classList.toggle('on', review.tracking)
   $('#st-track').hidden = !review.tracking
