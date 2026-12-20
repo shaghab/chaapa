@@ -845,16 +845,24 @@ function hfSection() {
   return Math.max(0, s ? all.findIndex((x) => x.from === s.from) : 0)
 }
 
-function toggleLayoutFlag(flag: 'titlePage' | 'evenOdd') {
+/** Runs a change that can alter which header or footer a page shows: an open one is
+ *  saved and closed first, then the one its page now shows is opened in its place. */
+function reopeningHF(change: () => void) {
   const open = chrome.current()
   const slot = open && (open.kind === 'header' || open.kind === 'footer') ? open.kind : null
   const page = open ? Number(open.host.dataset.page ?? 0) : 0
+  chrome.close()
+  change()
+  if (slot) requestAnimationFrame(() => chrome.editHeaderFooter(slot, page))
+}
+
+function toggleLayoutFlag(flag: 'titlePage' | 'evenOdd') {
   // Different First Page belongs to a section; Different Odd & Even to the document.
   const sec = hfSection()
-  chrome.close()
-  if (flag === 'titlePage') editor.view.dispatch(setSectionHF(editor.state.tr, sec, { titlePage: !sectionHF(editor.state.doc, sec).titlePage }))
-  else editor.view.dispatch(editor.state.tr.setDocAttribute(flag, !editor.state.doc.attrs[flag]))
-  if (slot) requestAnimationFrame(() => chrome.editHeaderFooter(slot, page))
+  reopeningHF(() => {
+    if (flag === 'titlePage') editor.view.dispatch(setSectionHF(editor.state.tr, sec, { titlePage: !sectionHF(editor.state.doc, sec).titlePage }))
+    else editor.view.dispatch(editor.state.tr.setDocAttribute(flag, !editor.state.doc.attrs[flag]))
+  })
 }
 
 function switchHF(slot: 'header' | 'footer') {
@@ -1256,8 +1264,9 @@ $('#pagenum-dialog').addEventListener('submit', (e) => {
   const start = $<HTMLInputElement>('#pagenum-at').checked && Number.isFinite(n) ? Math.max(0, Math.min(9999, n)) : null
   const patch = { pageFormat: fmt === 'decimal' ? null : fmt, pageStart: start }
   const now = sectionHF(editor.state.doc, pageNumSection)
-  if (now.pageFormat !== patch.pageFormat || now.pageStart !== patch.pageStart) editor.view.dispatch(setSectionHF(editor.state.tr, pageNumSection, patch))
   closePageNumberDialog()
+  // A new start can turn a page from odd to even: the open header or footer follows it.
+  if (now.pageFormat !== patch.pageFormat || now.pageStart !== patch.pageStart) reopeningHF(() => editor.view.dispatch(setSectionHF(editor.state.tr, pageNumSection, patch)))
 })
 $('#pagenum-cancel').addEventListener('click', closePageNumberDialog)
 $('#link-remove').addEventListener('click', () => {
