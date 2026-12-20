@@ -514,8 +514,27 @@ function insertSectionBreak(start: SectionStart) {
 function setColumns(count: number) {
   if (subEditor) return
   const { state } = editor
-  const doc = state.doc
-  const { from, to, empty } = state.selection
+  const tr = state.tr
+  let { from, to } = state.selection
+  const { empty } = state.selection
+  if (!empty) {
+    // Nothing to do where the selection is all in columns of that number already.
+    const touched: PMNode[] = []
+    state.doc.forEach((node, pos) => {
+      if (pos < to && pos + node.nodeSize > from) touched.push(node)
+    })
+    if (touched.every((n) => (n.type.name === 'columns' ? n.attrs.count : 1) === count || n.type.name === 'sectionBreak')) return
+    // A selection inside columns changes only the blocks it covers: split the columns at its edges.
+    const $to = tr.doc.resolve(to)
+    if ($to.depth >= 2 && $to.node(1).type.name === 'columns' && $to.index(1) < $to.node(1).childCount - 1) tr.split($to.after(2), 1)
+    const $from = tr.doc.resolve(from)
+    if ($from.depth >= 2 && $from.node(1).type.name === 'columns' && $from.index(1) > 0) tr.split($from.before(2), 1)
+    from = tr.mapping.map(from)
+    to = tr.mapping.map(to, -1)
+  }
+  const doc = tr.doc
+  // Positions below are in the split document; later steps map them on from here.
+  const base = tr.steps.length
   const tops: { pos: number; node: PMNode }[] = []
   doc.forEach((node, pos) => tops.push({ pos, node }))
   const isEdge = (n: PMNode) => n.type.name === 'sectionBreak' || n.type.name === 'columns'
@@ -545,7 +564,6 @@ function setColumns(count: number) {
       last.items.push(t)
     } else runs.push({ pos: t.pos, end: t.pos + t.node.nodeSize, items: [t] })
   }
-  const tr = state.tr
   const type = state.schema.nodes.columns
   for (const run of runs.reverse()) {
     if (run.items.length === 1 && run.items[0].node.type === type && count > 1) {
@@ -558,7 +576,7 @@ function setColumns(count: number) {
       tr.lift(range, 0)
     }
     if (count > 1) {
-      const end = tr.mapping.map(run.end)
+      const end = tr.mapping.slice(base).map(run.end)
       tr.wrap(new NodeRange(tr.doc.resolve(run.pos), tr.doc.resolve(end), 0), [{ type, attrs: { count, space: 0.5 } }])
     }
   }

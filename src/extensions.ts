@@ -831,8 +831,8 @@ function layout(view: EditorView, lastPage: PageProps, zoom: number, notes: Note
     const lane = (v: number) => Math.floor(v / 1e7)
 
     // What a column holds, in reading order: lines of text, and blocks that can't be cut.
-    type Item = { pos: number; block: number; first: boolean; top: number; vis: number; adv: number }
-    const raw: { pos: number; block: number; first: boolean; top: number; bottom: number; lh: number; end: number | null; mb: number }[] = []
+    type Item = { pos: number; block: number; first: boolean; top: number; vis: number; adv: number; brk: boolean }
+    const raw: { pos: number; block: number; first: boolean; top: number; bottom: number; lh: number; end: number | null; mb: number; brk: boolean }[] = []
     for (const p of blockPieces(view, node, u.pos)) {
       const cs = getComputedStyle(p.el)
       const mb = parseFloat(cs.marginBottom) || 0
@@ -853,12 +853,13 @@ function layout(view: EditorView, lastPage: PageProps, zoom: number, notes: Note
             lh: Number.isFinite(lh) ? lh : (l.bottom - l.top) * 1.2,
             end: i === lines.length - 1 ? vr(last, last.bottom) : null,
             mb,
+            brk: false,
           }),
         )
       } else {
         const t = vr(rects[0], rects[0].top)
         const h = (rects[0].bottom - rects[0].top) / zoom
-        raw.push({ pos: p.pos, block: p.pos, first: true, top: t, bottom: t + h, lh: h, end: t + h, mb })
+        raw.push({ pos: p.pos, block: p.pos, first: true, top: t, bottom: t + h, lh: h, end: t + h, mb, brk: p.brk })
       }
     }
     const items: Item[] = raw.map((it, i) => {
@@ -866,7 +867,7 @@ function layout(view: EditorView, lastPage: PageProps, zoom: number, notes: Note
       const vis = it.end !== null ? it.end - it.top : Math.max(it.bottom - it.top, it.lh)
       // How far down the next item starts, measured where both sit in one column.
       const adv = nx && lane(nx.top) === lane(it.top) ? nx.top - it.top : it.end !== null ? it.end - it.top + it.mb : Math.max(it.bottom - it.top, it.lh)
-      return { pos: it.pos, block: it.block, first: it.first, top: it.top, vis, adv }
+      return { pos: it.pos, block: it.block, first: it.first, top: it.top, vis, adv, brk: it.brk }
     })
     if (!items.length) {
       overflow(bottom)
@@ -878,11 +879,15 @@ function layout(view: EditorView, lastPage: PageProps, zoom: number, notes: Note
       let used = 0
       let i = s
       for (; i < items.length; i++) {
-        if (used > 0 && used + items[i].vis > h + 0.5) {
-          if (++col === n) break
+        if (used + items[i].vis > h + 0.5) {
+          // On into the next column, unless it can't fit even at a column's top.
+          if (used === 0 || ++col === n) break
           used = 0
+          if (items[i].vis > h + 0.5) break
         }
         used += items[i].adv
+        // A page break ends the page's columns after it.
+        if (items[i].brk) return i - s + 1
       }
       return i - s
     }
@@ -917,6 +922,12 @@ function layout(view: EditorView, lastPage: PageProps, zoom: number, notes: Note
       }
       if (s + k >= items.length) {
         take(here)
+        // A page break at the very end: what follows the columns starts a new page.
+        if (items[items.length - 1].brk) {
+          overflow(bottom)
+          newPage({ pos: u.end, kind: 'block', indent: 0, cols: 0 }, bottom)
+          return
+        }
         break
       }
       if (k === 0) {
@@ -972,7 +983,7 @@ function layout(view: EditorView, lastPage: PageProps, zoom: number, notes: Note
 
 /** The blocks inside a node that are laid out one under another: list items are opened up. */
 function blockPieces(view: EditorView, parent: PMNode, parentPos: number) {
-  const out: { pos: number; end: number; el: HTMLElement; text: boolean }[] = []
+  const out: { pos: number; end: number; el: HTMLElement; text: boolean; brk: boolean }[] = []
   const add = (node: PMNode, pos: number) => {
     const name = node.type.name
     if (name === 'bulletList' || name === 'orderedList' || name === 'listItem') {
@@ -980,7 +991,7 @@ function blockPieces(view: EditorView, parent: PMNode, parentPos: number) {
       return
     }
     const el = view.nodeDOM(pos) as HTMLElement | null
-    if (el instanceof HTMLElement) out.push({ pos, end: pos + node.nodeSize, el, text: node.isTextblock })
+    if (el instanceof HTMLElement) out.push({ pos, end: pos + node.nodeSize, el, text: node.isTextblock, brk: name === 'pageBreak' })
   }
   parent.forEach((child, o) => add(child, parentPos + 1 + o))
   return out
