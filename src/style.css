@@ -449,3 +449,5 @@ button { font: inherit; color: inherit; }
 .ProseMirror .text-box-anchor.fl-abs > .text-box > * { cursor: text; }
 .ProseMirror .fl-dragging { opacity: .7; }
 .ProseMirror .text-box-anchor.wrap > .text-box { margin-bottom: 0; }
+/* A note reference in a repeated header row shows its original's number, without counting. */
+.ProseMirror .repeat-head .note-ref::after { counter-increment: none; content: attr(data-n); }

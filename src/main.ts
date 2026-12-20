@@ -165,6 +165,10 @@ let floatFrame = 0
 function placeFloats() {
   if (floats?.place()) window.dispatchEvent(new Event('chaapa:relayout'))
 }
+/** Places them on the next frame: after a change in the document or an open header, footer or note. */
+function schedulePlace() {
+  if (!floatFrame) floatFrame = requestAnimationFrame(() => ((floatFrame = 0), placeFloats()))
+}
 const chrome = setupChrome({
   placeStatic: (root, page) => floats?.placeStatic(root, page),
   editor,
@@ -178,7 +182,10 @@ const chrome = setupChrome({
     subEditor?.off('transaction', scheduleUI)
     subEditor?.off('update', markDirty)
     if (subEditor) floats?.untrack(subEditor)
+    subEditor?.off('transaction', schedulePlace)
     if (sub) floats?.track(sub)
+    sub?.on('transaction', schedulePlace)
+    schedulePlace()
     subEditor = sub
     subKind = kind
     sub?.on('transaction', scheduleUI)
@@ -190,9 +197,7 @@ const chrome = setupChrome({
 
 floats = setupFloats({ paper, zoom: zoomScale, info: () => chrome.info(), pageAt: (y) => chrome.pageAt(y) })
 floats.track(editor)
-editor.on('transaction', () => {
-  if (!floatFrame) floatFrame = requestAnimationFrame(() => ((floatFrame = 0), placeFloats()))
-})
+editor.on('transaction', schedulePlace)
 
 function insertImageFiles(files?: FileList | null) {
   const images = Array.from(files ?? []).filter((f) => f.type.startsWith('image/'))

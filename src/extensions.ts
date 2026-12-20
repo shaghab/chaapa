@@ -1191,6 +1191,19 @@ function headerClone(table: HTMLElement, rows: { el: HTMLElement }[], h: number,
     })
   }
   for (const e of t.querySelectorAll('.page-spacer')) e.remove()
+  // A note reference in the copy shows its original's number and doesn't count as
+  // another note (the numbers come from a CSS counter that every reference advances).
+  const root = table.closest('.ProseMirror')
+  if (root) {
+    const copies = t.querySelectorAll<HTMLElement>('.note-ref[data-note]')
+    const originals = rows.flatMap((r) => Array.from(r.el.querySelectorAll<HTMLElement>('.note-ref[data-note]')))
+    originals.forEach((o, k) => {
+      const kind = o.dataset.note === 'endnote' ? 'endnote' : 'footnote'
+      const all = Array.from(root.querySelectorAll<HTMLElement>(`.note-ref[data-note="${kind}"]`)).filter((e) => !e.closest('.repeat-head'))
+      const n = all.indexOf(o) + 1
+      if (copies[k] && n > 0) copies[k].dataset.n = kind === 'endnote' ? formatPageNumber(n, 'lowerRoman') : String(n)
+    })
+  }
   for (const e of t.querySelectorAll('.selectedCell, .ProseMirror-selectednode')) e.classList.remove('selectedCell', 'ProseMirror-selectednode')
   for (const e of t.querySelectorAll('[contenteditable]')) e.removeAttribute('contenteditable')
   t.classList.add('repeat-head')
