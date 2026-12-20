@@ -73,7 +73,10 @@ export function setupFloats(ctx: FloatContext) {
     let para: HTMLElement | null = o.outer.parentElement
     if (o.outer.classList.contains('text-box-anchor')) {
       let prev = o.outer.previousElementSibling as HTMLElement | null
-      while (prev && (prev.classList.contains('page-spacer') || prev.classList.contains('text-box-anchor'))) prev = prev.previousElementSibling as HTMLElement | null
+      // Past page spacers and other floating boxes (they share the paragraph), but not an
+      // in-line box: that one has a paragraph of its own, so this box goes by its own place.
+      const floating = (e: HTMLElement) => e.classList.contains('text-box-anchor') && !!e.querySelector(':scope > .text-box[data-wrap]')
+      while (prev && (prev.classList.contains('page-spacer') || floating(prev))) prev = prev.previousElementSibling as HTMLElement | null
       // Only a paragraph (a list's or quote's last one included) can hold it: after a table,
       // a section break or the like, the box goes by its own place, as it is saved.
       const last = (b: HTMLElement | null): HTMLElement | null =>
