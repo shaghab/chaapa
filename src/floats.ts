@@ -74,7 +74,8 @@ export function setupFloats(ctx: FloatContext) {
     if (o.outer.classList.contains('text-box-anchor')) {
       let prev = o.outer.previousElementSibling as HTMLElement | null
       while (prev && (prev.classList.contains('page-spacer') || prev.classList.contains('text-box-anchor'))) prev = prev.previousElementSibling as HTMLElement | null
-      para = prev ?? o.outer
+      // Not across a section break: a box that starts its section goes by its own place.
+      para = prev && !prev.classList.contains('section-break') ? prev : o.outer
     }
     if (!para) return null
     const pr = rect(para)
