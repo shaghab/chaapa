@@ -1218,7 +1218,9 @@ fn anchor_position(anchor: &Node) -> Map<String, Value> {
 
 /// A VML shape's floating position, from its style (`position:absolute; margin-left: ...`).
 fn vml_float(n: &Node) -> Option<Map<String, Value>> {
-    let shape = n.descendants().find(|d| d.is_element() && matches!(name(d), "shape" | "rect" | "roundrect") && attr(d, "style").is_some())?;
+    let shape = n
+        .descendants()
+        .find(|d| d.is_element() && matches!(name(d), "shape" | "rect" | "roundrect") && attr(d, "style").is_some() && d.ancestors().take_while(|a| a != n).all(|a| name(&a) != "txbxContent"))?;
     let style = attr(&shape, "style")?;
     let get = |k: &str| style.split(';').find_map(|kv| kv.split_once(':').filter(|(a, _)| a.trim().eq_ignore_ascii_case(k)).map(|(_, v)| v.trim().to_string()));
     if !get("position").is_some_and(|p| p.eq_ignore_ascii_case("absolute")) {
@@ -1306,13 +1308,15 @@ fn vml_float(n: &Node) -> Option<Map<String, Value>> {
         if blocks.is_empty() {
             blocks.push(json!({"type": "paragraph"}));
         }
+        // The box's own drawing, not one in its text (a picture in the box has its own).
+        let own = |d: &Node| d.is_element() && d.ancestors().take_while(|a| a != n).all(|a| name(&a) != "txbxContent");
         let width = n
             .descendants()
-            .find(|d| d.is_element() && name(d) == "extent")
+            .find(|d| own(d) && name(d) == "extent")
             .and_then(|e| num(attr(&e, "cx")))
             .map(|cx| (cx / 9525.0).round() as i64)
             .or_else(|| {
-                let style = n.descendants().find(|d| d.is_element() && attr(d, "style").is_some()).and_then(|d| attr(&d, "style"))?;
+                let style = n.descendants().find(|d| own(d) && attr(d, "style").is_some()).and_then(|d| attr(&d, "style"))?;
                 let w = style.split(';').find_map(|kv| kv.trim().strip_prefix("width:"))?;
                 let w = w.trim();
                 let pt: f64 = w.trim_end_matches("pt").trim_end_matches("px").parse().ok()?;
@@ -1324,13 +1328,13 @@ fn vml_float(n: &Node) -> Option<Map<String, Value>> {
         }
         // Floating: where it sits on the page, and how text wraps around it.
         // (DrawingML first; a VML-only box says it in its style.)
-        let drawing = n.descendants().find(|d| d.is_element() && name(d) == "anchor" && d.ancestors().all(|a| name(&a) != "Fallback"));
+        let drawing = n.descendants().find(|d| own(d) && name(d) == "anchor" && d.ancestors().all(|a| name(&a) != "Fallback"));
         if let Some(anchor) = drawing {
             let (wrap, align) = self.float_layout(&anchor, width.unwrap_or(0) as f64 * 15.0);
             attrs.insert("wrap".into(), json!(wrap));
             attrs.insert("align".into(), json!(align));
             attrs.extend(Self::anchor_position(&anchor));
-        } else if n.descendants().all(|d| !(d.is_element() && name(&d) == "inline")) {
+        } else if n.descendants().all(|d| !(own(&d) && name(&d) == "inline")) {
             if let Some(vml) = Self::vml_float(n) {
                 attrs.extend(vml);
             }

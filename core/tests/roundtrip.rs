@@ -622,3 +622,26 @@ fn a_floating_text_box_that_starts_a_section_stays_in_it() {
     let back = chaapa_core::docx_to_json(&bytes).unwrap();
     assert_eq!(block_types(&back["doc"]), ["paragraph", "sectionBreak", "textBox", "paragraph"]);
 }
+
+#[test]
+fn a_text_box_in_line_keeps_its_place_around_a_floating_picture() {
+    let page = json!({"width": 8.5, "height": 11.0, "marginTop": 1.0, "marginRight": 1.0, "marginBottom": 1.0, "marginLeft": 1.0});
+    let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    let doc = json!({"type": "doc", "content": [
+        {"type": "paragraph", "content": [{"type": "text", "text": "Before"}]},
+        {"type": "textBox", "attrs": {"width": 200}, "content": [{"type": "paragraph", "content": [
+            {"type": "text", "text": "Inside"},
+            {"type": "image", "attrs": {"src": png, "width": 40, "height": 20, "wrap": "behind", "align": "left", "relX": "page", "posX": 300.0, "relY": "page", "posY": 200.0}},
+        ]}]},
+    ]});
+    let bytes = chaapa_core::json_to_docx(&json!({"doc": doc, "page": page})).unwrap();
+    let back = chaapa_core::docx_to_json(&bytes).unwrap();
+    let boxes = find(&back["doc"], "textBox");
+    assert_eq!(boxes.len(), 1);
+    // The box stays in line: the picture's position is the picture's alone.
+    let a = &boxes[0]["attrs"];
+    assert!(a.get("wrap").is_none_or(|w| w.is_null()) && a.get("posX").is_none_or(|v| v.is_null()), "{a}");
+    let imgs = find(&back["doc"], "image");
+    assert_eq!(imgs.len(), 1);
+    assert_eq!(imgs[0]["attrs"]["wrap"], "behind");
+}
