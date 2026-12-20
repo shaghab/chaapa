@@ -86,6 +86,9 @@ struct Writer {
     /// Where the current section's text starts in `body`: a floating box is put back
     /// only into a paragraph of its own section.
     region_start: usize,
+    /// Where `body` ended after the last paragraph written: a floating box goes back only
+    /// into a paragraph (not a code line, rule or page break written as one).
+    para_end: usize,
     /// Comment id -> (number, first node, last node) by node address.
     comment_ids: HashMap<String, (u32, usize, usize)>,
     change_id: u32,
@@ -113,6 +116,7 @@ pub fn write_docx(doc: &Value, page: &PageSetup) -> Result<Vec<u8>, String> {
         para_prefix: None,
         sect_ppr: None,
         region_start: 0,
+        para_end: 0,
         comment_ids: HashMap::new(),
         change_id: 0,
         parts: Vec::new(),
@@ -392,10 +396,12 @@ impl Writer {
     fn capture(&mut self, rels: Vec<Rel>, f: impl FnOnce(&mut Self)) -> (String, Vec<Rel>) {
         let body = std::mem::take(&mut self.body);
         let start = std::mem::replace(&mut self.region_start, 0);
+        let para_end = std::mem::replace(&mut self.para_end, 0);
         let saved = std::mem::replace(&mut self.rels, rels);
         f(self);
         let rels = std::mem::replace(&mut self.rels, saved);
         self.region_start = start;
+        self.para_end = para_end;
         (std::mem::replace(&mut self.body, body), rels)
     }
 
@@ -449,13 +455,18 @@ impl Writer {
                 // A floating box goes back into the paragraph before it: reading took it out
                 // of that paragraph, and its offset is measured from the paragraph it is in.
                 let floating = matches!(b["attrs"]["wrap"].as_str(), Some("square" | "topBottom" | "behind" | "front"));
-                if floating && self.body.len() > self.region_start && self.body.ends_with("</w:p>") {
+                let reuse = floating && self.body.len() > self.region_start && self.body.len() == self.para_end;
+                if reuse {
                     self.body.truncate(self.body.len() - "</w:p>".len());
                 } else {
                     self.body.push_str("<w:p>");
                 }
                 self.text_box(b);
                 self.body.push_str("</w:p>");
+                // The next floating box joins the same paragraph, as the editor measures it.
+                if floating {
+                    self.para_end = self.body.len();
+                }
             }
             _ => {
                 // Unknown block: keep any inline text it has.
@@ -543,6 +554,7 @@ impl Writer {
         }
         self.inlines(arr(p));
         self.body.push_str("</w:p>");
+        self.para_end = self.body.len();
     }
 
     fn inlines(&mut self, nodes: &[Value]) {

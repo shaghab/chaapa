@@ -670,3 +670,30 @@ fn a_drawing_placed_from_a_margin_area_keeps_its_reference() {
     let a = &find(&back["doc"], "image")[0]["attrs"];
     assert_eq!((a["relX"].as_str(), a["posX"].as_f64(), a["relY"].as_str(), a["alignY"].as_str()), (Some("rightMargin"), Some(0.0), Some("bottomMargin"), Some("center")), "{a}");
 }
+
+#[test]
+fn a_floating_text_box_after_a_non_paragraph_gets_its_own() {
+    let page = json!({"width": 8.5, "height": 11.0, "marginTop": 1.0, "marginRight": 1.0, "marginBottom": 1.0, "marginLeft": 1.0});
+    let p = |t: &str| json!({"type": "paragraph", "content": [{"type": "text", "text": t}]});
+    let fl = |t: &str| json!({"type": "textBox", "attrs": {"width": 150, "wrap": "behind", "align": "left", "relX": "column", "posX": 0.0, "relY": "paragraph", "posY": 10.0}, "content": [p(t)]});
+    for before in [
+        json!({"type": "codeBlock", "content": [{"type": "text", "text": "code"}]}),
+        json!({"type": "horizontalRule"}),
+        json!({"type": "pageBreak"}),
+    ] {
+        let doc = json!({"type": "doc", "content": [p("Top"), before.clone(), fl("Box"), p("End")]});
+        let bytes = chaapa_core::json_to_docx(&json!({"doc": doc, "page": page})).unwrap();
+        let xml = part(&bytes, "word/document.xml");
+        // The box opens a paragraph of its own: one starts right before its drawing.
+        let at = xml.find("<wp:anchor ").unwrap();
+        let start = xml[..at].rfind("<w:p>").unwrap();
+        assert!(!xml[start..at].contains("</w:p>"), "{before}: {xml}");
+        assert!(xml[start..at].starts_with("<w:p><w:r>"), "{before}: {}", &xml[start..at]);
+    }
+    // After a list, it still goes into the list's last paragraph, as the editor measures it.
+    let list = json!({"type": "bulletList", "content": [{"type": "listItem", "content": [p("Item")]}]});
+    let doc = json!({"type": "doc", "content": [list, fl("Box"), p("End")]});
+    let xml = part(&chaapa_core::json_to_docx(&json!({"doc": doc, "page": page})).unwrap(), "word/document.xml");
+    let after = &xml[xml.find(">Item<").unwrap()..];
+    assert!(!after[..after.find("<wp:anchor ").unwrap()].contains("<w:p>"), "{xml}");
+}
