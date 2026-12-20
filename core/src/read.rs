@@ -351,6 +351,8 @@ fn build_sections(content: Vec<Value>, mut sects: Vec<Sect>, last: Sect, hf: &Ha
 pub struct Imported {
     pub doc: Value,
     pub page: PageSetup,
+    /// Saved in Web Layout: opens in the Pageless view.
+    pub pageless: bool,
 }
 
 // ---------------------------------------------------------------- entry
@@ -414,9 +416,12 @@ pub fn read_docx(bytes: &[u8]) -> Result<Imported, String> {
             ctx.load_numbering(&d);
         }
     }
-    let even_odd = part_of("settings")
-        .and_then(|p| text_of(&files, &p))
-        .and_then(|x| Document::parse(&x).ok().map(|d| flag(&d.root_element(), "evenAndOddHeaders") == Some(true)))
+    let settings = part_of("settings").and_then(|p| text_of(&files, &p));
+    let settings = settings.as_deref().and_then(|x| Document::parse(x).ok());
+    let even_odd = settings.as_ref().is_some_and(|d| flag(&d.root_element(), "evenAndOddHeaders") == Some(true));
+    let pageless = settings
+        .as_ref()
+        .and_then(|d| child(&d.root_element(), "view").and_then(|v| attr(&v, "val").map(|v| v == "web")))
         .unwrap_or(false);
     ctx.files = files;
 
@@ -488,7 +493,7 @@ pub fn read_docx(bytes: &[u8]) -> Result<Imported, String> {
     if !attrs.is_empty() {
         doc["attrs"] = Value::Object(attrs);
     }
-    Ok(Imported { doc, page })
+    Ok(Imported { doc, page, pageless })
 }
 
 fn used_comment_ids(blocks: &[Value]) -> std::collections::HashSet<String> {

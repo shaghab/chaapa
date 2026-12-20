@@ -467,6 +467,8 @@ export function createPagination(
   getZoom: () => number,
   getNotes: () => NoteSize[],
   onLayout: (info: PageInfo) => void,
+  /** Pageless view: one continuous sheet, no page breaks. */
+  getPageless: () => boolean = () => false,
 ) {
   return Extension.create({
     name: 'pagination',
@@ -509,7 +511,7 @@ export function createPagination(
               else if (++rounds > 6) return
               cancelAnimationFrame(raf)
               raf = requestAnimationFrame(() => {
-                const changed = layout(view, getPage(), getZoom(), getNotes(), onLayout)
+                const changed = getPageless() ? pageless(view, getPage(), getZoom(), getNotes(), onLayout) : layout(view, getPage(), getZoom(), getNotes(), onLayout)
                 if (changed) schedule(true)
               })
             }
@@ -569,6 +571,21 @@ const hashOf = (str: string) => {
   let h = 0
   for (let i = 0; i < str.length; i++) h = (Math.imul(h, 31) + str.charCodeAt(i)) | 0
   return h
+}
+
+/**
+ * Pageless view: the document is one sheet as long as its text, with the first
+ * page's margins and its footnotes at the end.
+ */
+function pageless(view: EditorView, lastPage: PageProps, zoom: number, notes: NoteSize[], onLayout: (info: PageInfo) => void): boolean {
+  if (!view.dom.isConnected) return false
+  const g = toPx(sectionsOf(view.state.doc, lastPage)[0].page)
+  const text = view.dom.getBoundingClientRect().height / zoom
+  const noteH = notes.length ? NOTE_SEPARATOR + notes.reduce((a, n) => a + n.height, 0) : 0
+  onLayout({ pages: 1, notes: [notes.map((n) => n.pos)], geoms: [{ ...g, height: g.marginTop + text + noteH + g.marginBottom, top: 0 }], secs: [0] })
+  if (pageKey.getState(view.state)?.sig === 'pageless') return false
+  view.dispatch(view.state.tr.setMeta(pageKey, { decos: DecorationSet.empty, sig: 'pageless' }).setMeta('addToHistory', false))
+  return true
 }
 
 function layout(view: EditorView, lastPage: PageProps, zoom: number, notes: NoteSize[], onLayout: (info: PageInfo) => void): boolean {

@@ -252,6 +252,13 @@
         <div class="panel" data-panel="view">
           <div class="group">
             <div class="group-body">
+              <button class="big" data-cmd="printLayout" data-view="print" title="Print Layout: the document as it will print, page by page"><i data-lucide="file-text"></i><span>Print Layout</span></button>
+              <button class="big" data-cmd="pageless" data-view="pageless" title="Pageless: one continuous page, without page breaks, headers or footers"><i data-lucide="scroll-text"></i><span>Pageless</span></button>
+            </div>
+            <div class="group-label">Views</div>
+          </div>
+          <div class="group">
+            <div class="group-body">
               <button class="big" data-cmd="zoomIn" title="Zoom In (Ctrl+Plus)"><i data-lucide="zoom-in"></i><span>Zoom In</span></button>
               <button class="big" data-cmd="zoomOut" title="Zoom Out (Ctrl+Minus)"><i data-lucide="zoom-out"></i><span>Zoom Out</span></button>
               <button class="big" data-cmd="zoom100" title="100% (Ctrl+0)"><i data-lucide="search"></i><span>100%</span></button>
@@ -372,6 +379,8 @@
         <span id="st-words">0 words</span>
         <span id="st-track" hidden>Track Changes: On</span>
         <span class="grow"></span>
+        <button data-cmd="printLayout" data-view="print" title="Print Layout"><i data-lucide="file-text"></i></button>
+        <button data-cmd="pageless" data-view="pageless" title="Pageless"><i data-lucide="scroll-text"></i></button>
         <button data-cmd="zoomOut" title="Zoom Out">−</button>
         <input type="range" id="zoom-range" min="25" max="300" step="5" value="100" title="Zoom" />
         <button data-cmd="zoomIn" title="Zoom In">+</button>

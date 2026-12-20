@@ -45,6 +45,8 @@ const app = {
   page: { ...DEFAULT_PAGE },
   zoom: 100,
   pages: 1,
+  /** Pageless view (Word's Web Layout): one continuous sheet. */
+  pageless: false,
   fontColor: '#ff0000',
   highlight: '#ffff00',
 }
@@ -112,6 +114,7 @@ const pagination = createPagination(
     window.dispatchEvent(new Event('chaapa:layouted'))
     scheduleUI()
   },
+  () => app.pageless,
 )
 /** The paper is as wide as the widest page. */
 let paperW = px(DEFAULT_PAGE.width)
@@ -171,6 +174,7 @@ function schedulePlace() {
 }
 const chrome = setupChrome({
   placeStatic: (root, page) => floats?.placeStatic(root, page),
+  pageless: () => app.pageless,
   editor,
   paper,
   page: () => app.page,
@@ -284,6 +288,7 @@ async function newDocument() {
   app.name = `Document${untitledCount}`
   app.dirty = false
   app.page = { ...DEFAULT_PAGE }
+  setView(false)
   applyPage()
   loadDocument({ type: 'doc', content: [{ type: 'paragraph' }] })
   updateTitle()
@@ -298,6 +303,7 @@ async function openDocument(path?: string) {
     app.path = opened.path
     app.name = opened.name
     app.page = { ...DEFAULT_PAGE, ...opened.page }
+    setView(opened.view === 'pageless')
     applyPage()
     loadDocument(await renderMetafiles(opened.doc))
     app.dirty = false
@@ -319,7 +325,7 @@ async function saveDocument(saveAs: boolean): Promise<boolean> {
     const json = editor.getJSON()
     const page = { ...app.page }
     const doc = await normalizeImages(json)
-    const saved = await api.save(saveAs ? null : app.path, app.name, { doc, page })
+    const saved = await api.save(saveAs ? null : app.path, app.name, { doc, page, view: app.pageless ? 'pageless' : 'print' })
     if (!saved) return false
     app.path = saved.path ?? app.path
     app.name = saved.name
@@ -419,6 +425,46 @@ function toPng(src: string): Promise<string> {
 }
 
 // ================================================================ page setup & zoom
+
+/** Print Layout (pages) or Pageless (one continuous sheet). */
+function setView(pageless: boolean) {
+  if (app.pageless === pageless) return
+  // An open header or footer has no page to stay on.
+  if (pageless) chrome.close()
+  app.pageless = pageless
+  paper.classList.toggle('pageless', pageless)
+  relayout()
+  scheduleUI()
+}
+
+/** Runs `fn` in Print Layout: from Pageless, once the pages are laid out. */
+function inPrintLayout(fn: () => void) {
+  if (!app.pageless) return fn()
+  setView(false)
+  afterLayout(fn)
+}
+
+/** Runs `fn` after the next layout has been drawn (or shortly, if none comes). */
+function afterLayout(fn: () => void) {
+  let done = false
+  const go = () => {
+    if (done) return
+    done = true
+    window.removeEventListener('chaapa:layouted', go)
+    requestAnimationFrame(() => requestAnimationFrame(fn))
+  }
+  window.addEventListener('chaapa:layouted', go)
+  setTimeout(go, 400)
+}
+
+/** Printing is always in pages: Pageless view is left for the print and restored after it. */
+function printDocument() {
+  if (!app.pageless) return window.print()
+  inPrintLayout(() => {
+    window.print()
+    setView(true)
+  })
+}
 
 function applyPage() {
   applySections()
@@ -701,7 +747,7 @@ const commands: Record<string, () => unknown> = {
   open: () => openDocument(),
   save: () => saveDocument(false),
   saveAs: () => saveDocument(true),
-  print: () => window.print(),
+  print: () => printDocument(),
   undo: () => ed().chain().focus().undo().run(),
   redo: () => ed().chain().focus().redo().run(),
   cut: () => {
@@ -765,6 +811,8 @@ const commands: Record<string, () => unknown> = {
   zoomIn: () => setZoom(app.zoom + 10),
   zoomOut: () => setZoom(app.zoom - 10),
   zoom100: () => setZoom(100),
+  printLayout: () => setView(false),
+  pageless: () => setView(true),
   pageWidth: () => setZoom(((workspace.clientWidth - 48) / paperW) * 100),
   rowAbove: () => ed().chain().focus().addRowBefore().run(),
   rowBelow: () => ed().chain().focus().addRowAfter().run(),
@@ -779,10 +827,11 @@ const commands: Record<string, () => unknown> = {
   keepRow: () => toggleKeepRow(),
 
   // Insert
-  header: () => chrome.editHeaderFooter('header', chrome.pageOfSelection()),
-  footer: () => chrome.editHeaderFooter('footer', chrome.pageOfSelection()),
-  pageNumber: () => insertPageNumber(false),
-  pageXofY: () => insertPageNumber(true),
+  // Headers and footers are on pages: Pageless view goes back to Print Layout first, as in Word.
+  header: () => inPrintLayout(() => chrome.editHeaderFooter('header', chrome.pageOfSelection())),
+  footer: () => inPrintLayout(() => chrome.editHeaderFooter('footer', chrome.pageOfSelection())),
+  pageNumber: () => inPrintLayout(() => insertPageNumber(false)),
+  pageXofY: () => inPrintLayout(() => insertPageNumber(true)),
   textBox: () =>
     editor
       .chain()
@@ -1483,6 +1532,8 @@ function updateStatus() {
     /* view not ready */
   }
   $('#st-page').textContent = `Page ${page} of ${app.pages}`
+  $('#st-page').hidden = app.pageless
+  $$('[data-view]').forEach((b) => b.classList.toggle('on', (b.dataset.view === 'pageless') === app.pageless))
   clearTimeout(wordTimer)
   wordTimer = window.setTimeout(() => {
     const doc = editor.state.doc
@@ -1602,4 +1653,4 @@ void api.launchFile().then((p) => {
 })
 
 // Exposed for automated UI tests.
-;(window as any).chaapa = { editor, app, loadDocument, applyPage, chrome, review, ed: () => ed(), renderMetafiles }
+;(window as any).chaapa = { editor, app, loadDocument, applyPage, chrome, review, ed: () => ed(), renderMetafiles, save: () => saveDocument(false), setView }

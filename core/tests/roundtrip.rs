@@ -697,3 +697,13 @@ fn a_floating_text_box_after_a_non_paragraph_gets_its_own() {
     let after = &xml[xml.find(">Item<").unwrap()..];
     assert!(!after[..after.find("<wp:anchor ").unwrap()].contains("<w:p>"), "{xml}");
 }
+
+#[test]
+fn the_pageless_view_is_kept_as_web_layout() {
+    let doc = json!({"type": "doc", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "Hi"}]}]});
+    let page = json!({"width": 8.5, "height": 11.0, "marginTop": 1.0, "marginRight": 1.0, "marginBottom": 1.0, "marginLeft": 1.0});
+    let web = chaapa_core::json_to_docx(&json!({"doc": doc, "page": page, "view": "pageless"})).unwrap();
+    assert_eq!(chaapa_core::docx_to_json(&web).unwrap()["view"], "pageless");
+    let print = chaapa_core::json_to_docx(&json!({"doc": doc, "page": page})).unwrap();
+    assert_eq!(chaapa_core::docx_to_json(&print).unwrap()["view"], "print");
+}

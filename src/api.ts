@@ -21,7 +21,10 @@ export interface Opened {
   name: string
   doc: any
   page: PageSetup
+  view?: View
 }
+
+export type View = 'print' | 'pageless'
 
 export interface Saved {
   path: string | null
@@ -43,7 +46,7 @@ async function devImport(file: Blob, name: string): Promise<Opened> {
   const res = await fetch('/__dev/import', { method: 'POST', body: file })
   if (!res.ok) throw new Error(await res.text())
   const r = await res.json()
-  return { path: null, name: name.replace(/\.docx$/i, ''), doc: r.doc, page: r.page }
+  return { path: null, name: name.replace(/\.docx$/i, ''), doc: r.doc, page: r.page, view: r.view }
 }
 
 export async function openDialog(): Promise<Opened | null> {
@@ -60,7 +63,7 @@ export async function launchFile(): Promise<string | null> {
   return isDesktop ? invoke<string | null>('launch_file') : null
 }
 
-export async function save(path: string | null, suggestedName: string, payload: { doc: any; page: PageSetup }): Promise<Saved | null> {
+export async function save(path: string | null, suggestedName: string, payload: { doc: any; page: PageSetup; view?: View }): Promise<Saved | null> {
   if (isDesktop) {
     const r = await invoke<[string, string] | null>('save', { path, suggestedName, payload })
     return r ? { path: r[0], name: r[1] } : null

@@ -51,15 +51,15 @@ impl PageSetup {
     }
 }
 
-/// Read a .docx file. Returns `{ "doc": <editor JSON>, "page": <PageSetup> }`.
+/// Read a .docx file. Returns `{ "doc": <editor JSON>, "page": <PageSetup>, "view": "print" | "pageless" }`.
 pub fn docx_to_json(bytes: &[u8]) -> Result<Value, String> {
     let r = read::read_docx(bytes)?;
-    Ok(json!({ "doc": r.doc, "page": r.page.to_json() }))
+    Ok(json!({ "doc": r.doc, "page": r.page.to_json(), "view": if r.pageless { "pageless" } else { "print" } }))
 }
 
 /// Write a .docx file from `{ "doc": <editor JSON>, "page": <PageSetup> }`.
 pub fn json_to_docx(payload: &Value) -> Result<Vec<u8>, String> {
     let doc = payload.get("doc").ok_or("missing doc")?;
     let page = payload.get("page").map(PageSetup::from_json).unwrap_or_default();
-    write::write_docx(doc, &page)
+    write::write_docx(doc, &page, payload["view"] == "pageless")
 }

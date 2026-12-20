@@ -102,7 +102,7 @@ struct ParaCtx {
     extra_indent: u32,
 }
 
-pub fn write_docx(doc: &Value, page: &PageSetup) -> Result<Vec<u8>, String> {
+pub fn write_docx(doc: &Value, page: &PageSetup, pageless: bool) -> Result<Vec<u8>, String> {
     let mut w = Writer {
         body: String::new(),
         rels: Vec::new(),
@@ -243,7 +243,7 @@ pub fn write_docx(doc: &Value, page: &PageSetup) -> Result<Vec<u8>, String> {
         }
     }
     let even_odd = attrs["evenOdd"].as_bool() == Some(true);
-    w.package(even_odd, has_notes)
+    w.package(even_odd, has_notes, pageless)
 }
 
 /// A run of top-level blocks that Word keeps as one section.
@@ -929,7 +929,7 @@ impl Writer {
         self.body.push_str("</w:tbl>");
     }
 
-    fn package(self, even_odd: bool, has_notes: bool) -> Result<Vec<u8>, String> {
+    fn package(self, even_odd: bool, has_notes: bool, pageless: bool) -> Result<Vec<u8>, String> {
         let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
         let opt = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
         let mut put = |path: &str, data: &[u8]| -> Result<(), String> {
@@ -948,6 +948,10 @@ impl Writer {
         put("docProps/core.xml", CORE_XML.as_bytes())?;
         put("word/styles.xml", STYLES_XML.as_bytes())?;
         let mut settings = SETTINGS_XML.to_string();
+        if pageless {
+            // Word's Web Layout is its pageless view.
+            settings = settings.replace("<w:defaultTabStop", r#"<w:view w:val="web"/><w:defaultTabStop"#);
+        }
         if even_odd {
             settings = settings.replace("<w:characterSpacingControl", "<w:evenAndOddHeaders/><w:characterSpacingControl");
         }
