@@ -1,7 +1,7 @@
 // Everything drawn around the text on each page: headers, footers, footnote
 // areas and the comments pane, plus the small editors used to change them.
 import { Editor, type AnyExtension } from '@tiptap/core'
-import { PAGE_GAP, NOTE_SEPARATOR, type PageInfo, type NoteSize } from './extensions'
+import { PAGE_GAP, NOTE_SEPARATOR, sectionsOf, toPx, type PageInfo, type NoteSize } from './extensions'
 import { collectNotes, commentRanges, fields, refreshFields, renderBlocks, roman, type Comment } from './features'
 import type { PageSetup } from './api'
 
@@ -31,6 +31,10 @@ export function setupChrome(ctx: ChromeContext) {
   const layer = document.createElement('div')
   layer.id = 'page-layer'
   paper.appendChild(layer)
+  // The sheets of paper, under the text.
+  const sheets = document.createElement('div')
+  sheets.id = 'sheet-layer'
+  paper.prepend(sheets)
   const pane = document.createElement('div')
   pane.id = 'comments-pane'
   paper.appendChild(pane)
@@ -38,14 +42,21 @@ export function setupChrome(ctx: ChromeContext) {
   measurer.className = 'ProseMirror note-measure'
   document.body.appendChild(measurer)
 
-  let info: PageInfo = { pages: 1, notes: [[]] }
+  let info: PageInfo = { pages: 1, notes: [[]], geoms: [{ ...toPx(ctx.page()), top: 0 }] }
   let lastSig = ''
   let sub: { key: string; kind: SubKind; host: HTMLElement; editor: Editor; start: string; commit: (blocks: any[]) => void } | null = null
 
   const attrs = () => editor.state.doc.attrs as { headers: any; footers: any; titlePage: boolean; evenOdd: boolean; comments: Record<string, Comment> | null }
-  const geometry = () => {
-    const p = ctx.page()
-    return { H: px(p.height), W: px(p.width), mt: px(p.marginTop), mb: px(p.marginBottom), ml: px(p.marginLeft), mr: px(p.marginRight) }
+  /** Page i's size and margins (px), and how far down the paper it starts, gaps left out. */
+  const geometry = (i: number) => {
+    const g = info.geoms[Math.min(i, info.geoms.length - 1)] ?? { ...toPx(ctx.page()), top: 0 }
+    return { H: g.height, W: g.width, mt: g.marginTop, mb: g.marginBottom, ml: g.marginLeft, mr: g.marginRight, top: g.top }
+  }
+  /** The page (from 0) at a height down the paper, in page px. */
+  const pageAt = (y: number) => {
+    let i = 0
+    while (i + 1 < info.pages && geometry(i + 1).top + (i + 1) * PAGE_GAP <= y) i++
+    return i
   }
   /** Which header or footer a page uses. */
   const kindFor = (page: number) => {
@@ -61,7 +72,7 @@ export function setupChrome(ctx: ChromeContext) {
     if (host) return String(Number(host.dataset.page) + 1)
     const r = el.getBoundingClientRect()
     const y = (r.top - paper.getBoundingClientRect().top) / ctx.zoom()
-    return String(Math.min(info.pages, Math.max(1, Math.floor(y / (geometry().H + PAGE_GAP)) + 1)))
+    return String(pageAt(y) + 1)
   }
 
   // ---------------------------------------------------------------- notes
@@ -84,10 +95,12 @@ export function setupChrome(ctx: ChromeContext) {
 
   /** Footnote references and the room each note's text needs. */
   function measureNotes(): NoteSize[] {
-    const g = geometry()
-    const width = g.W - g.ml - g.mr
-    measurer.style.width = `${width}px`
+    // A note is as wide as the text of its section's pages.
+    const secs = sectionsOf(editor.state.doc, ctx.page())
     return collectNotes(editor.state.doc, 'footnote').map(({ pos, node, n }) => {
+      const p = (secs.find((s) => pos >= s.from && pos <= s.to) ?? secs[secs.length - 1]).page
+      const width = px(p.width - p.marginLeft - p.marginRight)
+      measurer.style.width = `${width}px`
       const key = `${width}|${n}|${JSON.stringify(node.attrs.content)}`
       let h = heights.get(key)
       if (h === undefined) {
@@ -105,16 +118,25 @@ export function setupChrome(ctx: ChromeContext) {
   function render(next?: PageInfo) {
     if (next) info = next
     const a = attrs()
-    const g = geometry()
     const footnotes = collectNotes(editor.state.doc, 'footnote')
-    const sig = JSON.stringify([info, a.headers, a.footers, a.titlePage, a.evenOdd, g, footnotes.map((f) => f.node.attrs.content)])
+    const sig = JSON.stringify([info, a.headers, a.footers, a.titlePage, a.evenOdd, footnotes.map((f) => f.node.attrs.content)])
     refreshFields(editor.view.dom)
     if (sig === lastSig) return
     lastSig = sig
     const byPos = new Map(footnotes.map((f) => [f.pos, f]))
     const out: HTMLElement[] = []
+    const sheetEls: HTMLElement[] = []
     for (let i = 0; i < info.pages; i++) {
-      const pageTop = `${i} * (var(--page-h) + var(--gap))`
+      const g = geometry(i)
+      // Printed, there are no gaps between the pages.
+      const pageTop = `${g.top}px + ${i} * var(--gap)`
+      const pageBottom = `${g.top + g.H}px + ${i} * var(--gap)`
+      const sheet = document.createElement('div')
+      sheet.className = 'sheet'
+      sheet.style.top = `calc(${pageTop})`
+      sheet.style.width = `${g.W}px`
+      sheet.style.height = `${g.H}px`
+      sheetEls.push(sheet)
       for (const slot of ['header', 'footer'] as Slot[]) {
         const key = `${slot}:${i}`
         let el: HTMLElement
@@ -129,8 +151,8 @@ export function setupChrome(ctx: ChromeContext) {
         el.dataset.slot = slot
         el.dataset.label = `${kindFor(i) === 'first' ? 'First Page ' : kindFor(i) === 'even' ? 'Even Page ' : a.evenOdd ? 'Odd Page ' : ''}${slot === 'header' ? 'Header' : 'Footer'}`
         el.style.left = `${g.ml}px`
-        el.style.right = `${g.mr}px`
-        el.style.top = slot === 'header' ? `calc(${pageTop} + 0.5in)` : `calc(${pageTop} + var(--page-h) - 0.5in)`
+        el.style.width = `${g.W - g.ml - g.mr}px`
+        el.style.top = slot === 'header' ? `calc(${pageTop} + 0.5in)` : `calc(${pageBottom} - 0.5in)`
         refreshFields(el)
         out.push(el)
       }
@@ -139,8 +161,8 @@ export function setupChrome(ctx: ChromeContext) {
         const box = document.createElement('div')
         box.className = 'page-notes ProseMirror'
         box.style.left = `${g.ml}px`
-        box.style.right = `${g.mr}px`
-        box.style.top = `calc(${pageTop} + var(--page-h) - ${g.mb}px)`
+        box.style.width = `${g.W - g.ml - g.mr}px`
+        box.style.top = `calc(${pageBottom} - ${g.mb}px)`
         box.style.setProperty('--sep', `${NOTE_SEPARATOR}px`)
         for (const f of notes) {
           const key = `footnote:${f.n - 1}`
@@ -151,6 +173,7 @@ export function setupChrome(ctx: ChromeContext) {
       }
     }
     layer.replaceChildren(...out)
+    sheets.replaceChildren(...sheetEls)
     renderComments()
   }
 
@@ -442,6 +465,9 @@ export function setupChrome(ctx: ChromeContext) {
     deleteComment,
     gotoComment,
     current: () => sub,
+    pageAt,
+    /** The last layout: pages, their notes and geometry. */
+    info: () => info,
     pageOfSelection: () => {
       try {
         return Number(fields.resolve('page', (editor.view.domAtPos(editor.state.selection.from).node as HTMLElement).parentElement ?? editor.view.dom)) - 1

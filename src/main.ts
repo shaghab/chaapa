@@ -1,6 +1,6 @@
 import './style.css'
 import { Editor } from '@tiptap/core'
-import { EditorState, TextSelection } from '@tiptap/pm/state'
+import { EditorState, Selection, TextSelection } from '@tiptap/pm/state'
 import type { AnyExtension } from '@tiptap/core'
 import StarterKit from '@tiptap/starter-kit'
 import { TextStyle, Color, FontFamily, FontSize } from '@tiptap/extension-text-style'
@@ -9,11 +9,14 @@ import TextAlign from '@tiptap/extension-text-align'
 import Subscript from '@tiptap/extension-subscript'
 import Superscript from '@tiptap/extension-superscript'
 import { Table, TableHeader } from '@tiptap/extension-table'
-import type { Node as PMNode } from '@tiptap/pm/model'
+import { NodeRange, type Node as PMNode } from '@tiptap/pm/model'
 import { createIcons, icons } from './icons'
 import * as api from './api'
 import type { PageSetup } from './api'
-import { ParagraphFormat, PageBreak, ShadedTableCell, WordTableRow, Search, searchKey, createPagination, PAGE_GAP, type SearchState } from './extensions'
+import {
+  ParagraphFormat, PageBreak, SectionBreak, Columns, ShadedTableCell, WordTableRow, Search, searchKey, createPagination, sectionsOf, sectionLook, pageName,
+  type SearchState, type PageProps, type SectionStart,
+} from './extensions'
 import {
   WordDocument, Field, Footnote, CommentMark, Insertion, Deletion, TrackChanges, TextBox, WordImage, Endnotes, LineMetrics,
   review, resolveChanges, collectChanges, lineFactor, clearLineFactors, refreshFields,
@@ -84,6 +87,8 @@ const contentExtensions = (): AnyExtension[] => [
   ShadedTableCell,
   ParagraphFormat,
   PageBreak,
+  SectionBreak,
+  Columns,
   Field,
   Footnote,
   CommentMark,
@@ -94,18 +99,21 @@ const contentExtensions = (): AnyExtension[] => [
 ]
 
 const pagination = createPagination(
-  () => ({ height: px(app.page.height), marginTop: px(app.page.marginTop), marginBottom: px(app.page.marginBottom) }),
+  () => app.page,
   () => zoomScale(),
   () => chrome?.measureNotes() ?? [],
   (info) => {
     app.pages = info.pages
     paper.style.setProperty('--pages', String(info.pages))
+    paper.style.setProperty('--sheets-h', `${info.geoms.reduce((a, g) => a + g.height, 0)}px`)
     chrome?.render(info)
     window.dispatchEvent(new Event('chaapa:layouted'))
     scheduleUI()
   },
 )
-const zoomScale = () => paper.getBoundingClientRect().width / px(app.page.width) || 1
+/** The paper is as wide as the widest page. */
+let paperW = px(DEFAULT_PAGE.width)
+const zoomScale = () => paper.getBoundingClientRect().width / paperW || 1
 
 const editor = new Editor({
   element: $('#editor'),
@@ -135,7 +143,10 @@ const editor = new Editor({
       return true
     },
   },
-  onUpdate: () => markDirty(),
+  onUpdate: () => {
+    markDirty()
+    applySections()
+  },
   onTransaction: () => scheduleUI(),
 })
 
@@ -174,7 +185,8 @@ function insertImageFiles(files?: FileList | null) {
 
 async function insertImage(src: string) {
   const size = await imageSize(src).catch(() => null)
-  const maxW = px(app.page.width - app.page.marginLeft - app.page.marginRight)
+  const p = cursorPage()
+  const maxW = px(p.width - p.marginLeft - p.marginRight)
   const attrs: Record<string, unknown> = { src }
   if (size) {
     const w = Math.min(size.w, maxW)
@@ -209,6 +221,8 @@ function loadDocument(doc: any) {
   }
   const state = EditorState.create({ doc: node, plugins: editor.state.plugins })
   editor.view.updateState(state)
+  // The paper follows the new document's sections (an update event would do this, but none fires here).
+  applySections()
   editor.commands.setTextSelection(1)
   workspace.scrollTop = 0
   editor.commands.focus('start')
@@ -384,24 +398,190 @@ function toPng(src: string): Promise<string> {
 // ================================================================ page setup & zoom
 
 function applyPage() {
-  const p = app.page
-  const root = document.documentElement.style
-  root.setProperty('--page-w', `${p.width}in`)
-  root.setProperty('--m-top', `${p.marginTop}in`)
-  root.setProperty('--m-right', `${p.marginRight}in`)
-  root.setProperty('--m-bottom', `${p.marginBottom}in`)
-  root.setProperty('--m-left', `${p.marginLeft}in`)
-  root.setProperty('--page-h', `${p.height}in`)
-  $('#page-style').textContent = `@page { size: ${p.width}in ${p.height}in; margin: 0; }`
+  applySections()
   relayout()
 }
 
+let sectionSig = ''
+/**
+ * The paper and printing follow the sections: the paper is as wide as the
+ * widest page, starts with the first page's top margin, and the text area is
+ * the last section's (other sections' blocks are moved by the difference).
+ */
+function applySections() {
+  const p = app.page
+  const doc = editor.state.doc
+  const look = sectionLook(doc, p)
+  const first = sectionsOf(doc, p)[0].page
+  const sig = JSON.stringify([p, look, first])
+  if (sig === sectionSig) return false
+  sectionSig = sig
+  paperW = look.width
+  const root = document.documentElement.style
+  root.setProperty('--page-w', `${p.width}in`)
+  root.setProperty('--paper-w', `${look.width}px`)
+  root.setProperty('--m-top', `${first.marginTop}in`)
+  root.setProperty('--m-right', `${look.width - px(p.width) + px(p.marginRight)}px`)
+  root.setProperty('--m-bottom', `${p.marginBottom}in`)
+  root.setProperty('--m-left', `${p.marginLeft}in`)
+  root.setProperty('--page-h', `${p.height}in`)
+  // Printed, each block names its page size where sizes differ.
+  const first0 = look.sizes[0] ?? p
+  $('#page-style').textContent =
+    `@page { size: ${(look.named ? first : first0).width}in ${(look.named ? first : first0).height}in; margin: 0; }` +
+    (look.named ? look.sizes.map((z) => `@page ${pageName(z)} { size: ${z.width}in ${z.height}in; margin: 0; }`).join('') : '')
+  return true
+}
+
+/** The sections the selection is in. */
+function selectedSections() {
+  const { from, to } = editor.state.selection
+  return sectionsOf(editor.state.doc, app.page).filter((s, i, all) => (s.to >= from && s.from <= to) || (i === all.length - 1 && from >= s.from))
+}
+
+/** The page setup of the section the cursor is in. */
+const cursorPage = (): PageProps => selectedSections()[0]?.page ?? app.page
+
 const relayout = () => window.dispatchEvent(new Event('chaapa:relayout'))
 
-function setPage(change: Partial<PageSetup>) {
-  app.page = { ...app.page, ...change }
-  applyPage()
-  markDirty()
+/** Changes the page setup of the sections the selection is in. */
+function setPage(change: Partial<PageSetup> | ((p: PageProps) => Partial<PageSetup>)) {
+  const secs = selectedSections()
+  const tr = editor.state.tr
+  let last = false
+  for (const s of secs) {
+    const c = typeof change === 'function' ? change(s.page) : change
+    // Choosing what a section already has changes nothing (and adds no undo step).
+    if (Object.entries(c).every(([k, v]) => s.page[k as keyof PageProps] === v)) continue
+    if (s.breakPos === null) {
+      app.page = { ...app.page, ...c }
+      last = true
+    } else tr.setNodeMarkup(s.breakPos, undefined, { ...tr.doc.nodeAt(s.breakPos)!.attrs, ...c })
+  }
+  if (tr.docChanged) editor.view.dispatch(tr)
+  if (last) {
+    applyPage()
+    markDirty()
+  }
+}
+
+/** Ends the current section at the cursor; the new section starts on the next page or on this one. */
+function insertSectionBreak(start: SectionStart) {
+  // Headers, footers and notes have no sections.
+  if (subEditor) return
+  const { state } = editor
+  const tr = state.tr
+  if (!tr.selection.empty) tr.deleteSelection()
+  const pos = tr.selection.from
+  const $p = tr.doc.resolve(pos)
+  const sec = sectionsOf(tr.doc, app.page).find((s) => pos >= s.from && pos <= s.to) ?? sectionsOf(tr.doc, app.page).at(-1)!
+  // Splits what the cursor is in (paragraph, list, columns) down to the top level; a break
+  // can't go inside a table or text box, so it goes after it.
+  const splittable = ['paragraph', 'heading', 'columns', 'bulletList', 'orderedList', 'listItem', 'blockquote']
+  let at = pos
+  if ($p.depth > 0) {
+    let atStart = $p.parentOffset === 0
+    let atEnd = $p.parentOffset === $p.parent.content.size
+    let ok = $p.parent.isTextblock
+    for (let d = 1; d < $p.depth; d++) {
+      if (!splittable.includes($p.node(d).type.name)) ok = false
+      if ($p.index(d) !== 0) atStart = false
+      if ($p.index(d) !== $p.node(d).childCount - 1) atEnd = false
+    }
+    if (!ok) at = $p.after(1)
+    else if (atStart) at = $p.before(1)
+    else if (atEnd) at = $p.after(1)
+    else {
+      tr.split(pos, $p.depth)
+      at = pos + $p.depth
+    }
+  }
+  const schema = state.schema
+  tr.insert(at, schema.nodes.sectionBreak.create({ ...sec.page, start }))
+  const after = at + 1
+  // Keep a paragraph to type in after the break.
+  const next = tr.doc.resolve(after).nodeAfter
+  if (!next || next.type.name === 'sectionBreak') tr.insert(after, schema.nodes.paragraph.create())
+  tr.setSelection(Selection.near(tr.doc.resolve(after), 1))
+  editor.view.dispatch(tr.scrollIntoView())
+  editor.view.focus()
+}
+
+/**
+ * Sets text in columns. A range of text gets its own columns; with just a
+ * cursor, the whole section it is in does. One column takes them away.
+ */
+function setColumns(count: number) {
+  if (subEditor) return
+  const { state } = editor
+  const tr = state.tr
+  let { from, to } = state.selection
+  const { empty } = state.selection
+  if (!empty) {
+    // Nothing to do where the selection is all in columns of that number already.
+    const touched: PMNode[] = []
+    state.doc.forEach((node, pos) => {
+      if (pos < to && pos + node.nodeSize > from) touched.push(node)
+    })
+    if (touched.every((n) => (n.type.name === 'columns' ? n.attrs.count : 1) === count || n.type.name === 'sectionBreak')) return
+    // A selection inside columns changes only the blocks it covers: split the columns at its edges.
+    const $to = tr.doc.resolve(to)
+    if ($to.depth >= 2 && $to.node(1).type.name === 'columns' && $to.index(1) < $to.node(1).childCount - 1) tr.split($to.after(2), 1)
+    const $from = tr.doc.resolve(from)
+    if ($from.depth >= 2 && $from.node(1).type.name === 'columns' && $from.index(1) > 0) tr.split($from.before(2), 1)
+    from = tr.mapping.map(from)
+    to = tr.mapping.map(to, -1)
+  }
+  const doc = tr.doc
+  // Positions below are in the split document; later steps map them on from here.
+  const base = tr.steps.length
+  const tops: { pos: number; node: PMNode }[] = []
+  doc.forEach((node, pos) => tops.push({ pos, node }))
+  const isEdge = (n: PMNode) => n.type.name === 'sectionBreak' || n.type.name === 'columns'
+  let a: number
+  let b: number
+  if (empty) {
+    let i = tops.findIndex((t) => from > t.pos && from < t.pos + t.node.nodeSize)
+    if (i < 0) i = Math.max(0, tops.findIndex((t) => t.pos >= from))
+    if (tops[i].node.type.name === 'sectionBreak' && i > 0) i--
+    a = b = i
+    if (!isEdge(tops[i].node)) {
+      while (a > 0 && !isEdge(tops[a - 1].node)) a--
+      while (b < tops.length - 1 && !isEdge(tops[b + 1].node)) b++
+    }
+  } else {
+    a = tops.findIndex((t) => t.pos + t.node.nodeSize > from)
+    b = tops.length - 1 - [...tops].reverse().findIndex((t) => t.pos < to)
+  }
+  // Runs of blocks between section breaks, last first so earlier positions stay put.
+  const runs: { pos: number; end: number; items: typeof tops }[] = []
+  for (let i = a; i <= b; i++) {
+    const t = tops[i]
+    if (t.node.type.name === 'sectionBreak') continue
+    const last = runs.at(-1)
+    if (last && last.end === t.pos) {
+      last.end = t.pos + t.node.nodeSize
+      last.items.push(t)
+    } else runs.push({ pos: t.pos, end: t.pos + t.node.nodeSize, items: [t] })
+  }
+  const type = state.schema.nodes.columns
+  for (const run of runs.reverse()) {
+    if (run.items.length === 1 && run.items[0].node.type === type && count > 1) {
+      tr.setNodeMarkup(run.pos, undefined, { ...run.items[0].node.attrs, count })
+      continue
+    }
+    for (const t of [...run.items].reverse()) {
+      if (t.node.type !== type) continue
+      const range = new NodeRange(tr.doc.resolve(t.pos + 1), tr.doc.resolve(t.pos + t.node.nodeSize - 1), 1)
+      tr.lift(range, 0)
+    }
+    if (count > 1) {
+      const end = tr.mapping.slice(base).map(run.end)
+      tr.wrap(new NodeRange(tr.doc.resolve(run.pos), tr.doc.resolve(end), 0), [{ type, attrs: { count, space: 0.5 } }])
+    }
+  }
+  if (tr.docChanged) editor.view.dispatch(tr.scrollIntoView())
+  editor.view.focus()
 }
 
 function setZoom(z: number) {
@@ -426,9 +606,11 @@ window.addEventListener('resize', relayout)
 
 // Clicking the grey area or page margins puts the caret in the document.
 workspace.addEventListener('mousedown', (e) => {
-  if (e.target === workspace || e.target === zoomBox || e.target === paper || (e.target as HTMLElement).id === 'page-layer') {
+  const t = e.target as HTMLElement
+  const onPaper = t === paper || t.id === 'page-layer' || !!t.closest('#sheet-layer')
+  if (t === workspace || t === zoomBox || onPaper) {
     e.preventDefault()
-    const below = e.target === paper ? e.clientY > paper.getBoundingClientRect().top + 40 : true
+    const below = onPaper ? e.clientY > paper.getBoundingClientRect().top + 40 : true
     editor.commands.focus(below ? 'end' : 'start')
   }
 })
@@ -555,7 +737,7 @@ const commands: Record<string, () => unknown> = {
   zoomIn: () => setZoom(app.zoom + 10),
   zoomOut: () => setZoom(app.zoom - 10),
   zoom100: () => setZoom(100),
-  pageWidth: () => setZoom(((workspace.clientWidth - 48) / px(app.page.width)) * 100),
+  pageWidth: () => setZoom(((workspace.clientWidth - 48) / paperW) * 100),
   rowAbove: () => ed().chain().focus().addRowBefore().run(),
   rowBelow: () => ed().chain().focus().addRowAfter().run(),
   colLeft: () => ed().chain().focus().addColumnBefore().run(),
@@ -744,18 +926,25 @@ const onMenuOpen: Record<string, () => void> = {
     $('[data-para-space="after"]').textContent = after > 0 ? 'Remove Space After Paragraph' : 'Add Space After Paragraph'
   },
   'margins-menu': () => {
-    const p = app.page
+    const p = cursorPage()
     $$('#margins-menu [data-margins]').forEach((x) => {
       const [t, l, b, r] = x.dataset.margins!.split(',').map(Number)
       x.classList.toggle('on', t === p.marginTop && l === p.marginLeft && b === p.marginBottom && r === p.marginRight)
     })
   },
   'orientation-menu': () => {
-    const land = app.page.width > app.page.height
+    const p = cursorPage()
+    const land = p.width > p.height
     $$('#orientation-menu [data-orient]').forEach((x) => x.classList.toggle('on', (x.dataset.orient === 'landscape') === land))
   },
+  'columns-menu': () => {
+    const { $from } = editor.state.selection
+    const cols = $from.depth > 0 && $from.node(1).type.name === 'columns' ? $from.node(1).attrs.count : 1
+    $$('#columns-menu [data-columns]').forEach((x) => x.classList.toggle('on', Number(x.dataset.columns) === cols))
+  },
   'size-menu': () => {
-    const [a, b] = [Math.min(app.page.width, app.page.height), Math.max(app.page.width, app.page.height)]
+    const p = cursorPage()
+    const [a, b] = [Math.min(p.width, p.height), Math.max(p.width, p.height)]
     $$('#size-menu [data-size]').forEach((x) => {
       const [w, h] = x.dataset.size!.split(',').map(Number)
       x.classList.toggle('on', Math.abs(w - a) < 0.02 && Math.abs(h - b) < 0.02)
@@ -788,18 +977,31 @@ $$('#margins-menu [data-margins]').forEach((b) =>
 )
 $$('#orientation-menu [data-orient]').forEach((b) =>
   b.addEventListener('click', () => {
-    const { width, height } = app.page
     const land = b.dataset.orient === 'landscape'
-    if (land !== width > height) setPage({ width: height, height: width })
+    setPage(({ width, height }) => (land !== width > height ? { width: height, height: width } : {}))
     closeMenus()
   }),
 )
 $$('#size-menu [data-size]').forEach((b) =>
   b.addEventListener('click', () => {
     const [w, h] = b.dataset.size!.split(',').map(Number)
-    const land = app.page.width > app.page.height
-    setPage(land ? { width: h, height: w } : { width: w, height: h })
+    setPage((p) => (p.width > p.height ? { width: h, height: w } : { width: w, height: h }))
     closeMenus()
+  }),
+)
+
+$$('#columns-menu [data-columns]').forEach((b) =>
+  b.addEventListener('click', () => {
+    closeMenus()
+    setColumns(Number(b.dataset.columns))
+  }),
+)
+$$('#breaks-menu [data-break]').forEach((b) =>
+  b.addEventListener('click', () => {
+    closeMenus()
+    const kind = b.dataset.break!
+    if (kind === 'page') ed().chain().focus().setPageBreak().run()
+    else insertSectionBreak(kind as SectionStart)
   }),
 )
 
@@ -1176,12 +1378,10 @@ function updateUI() {
 
 let wordTimer = 0
 function updateStatus() {
-  const pitch = px(app.page.height) + PAGE_GAP
   let page = 1
   try {
-    const scale = paper.getBoundingClientRect().width / px(app.page.width) || 1
-    const y = (editor.view.coordsAtPos(editor.state.selection.head).top - paper.getBoundingClientRect().top) / scale
-    page = Math.min(app.pages, Math.max(1, Math.floor(y / pitch) + 1))
+    const y = (editor.view.coordsAtPos(editor.state.selection.head).top - paper.getBoundingClientRect().top) / zoomScale()
+    page = Math.min(app.pages, chrome.pageAt(y) + 1)
   } catch {
     /* view not ready */
   }

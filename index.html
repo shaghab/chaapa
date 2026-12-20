@@ -190,6 +190,8 @@
               <button class="big" data-menu="margins-menu" title="Margins"><i data-lucide="square-dashed"></i><span>Margins ▾</span></button>
               <button class="big" data-menu="orientation-menu" title="Orientation"><i data-lucide="rectangle-vertical"></i><span>Orientation ▾</span></button>
               <button class="big" data-menu="size-menu" title="Size"><i data-lucide="file"></i><span>Size ▾</span></button>
+              <button class="big" data-menu="columns-menu" title="Columns"><i data-lucide="columns-2"></i><span>Columns ▾</span></button>
+              <button class="big" data-menu="breaks-menu" title="Breaks"><i data-lucide="between-horizontal-start"></i><span>Breaks ▾</span></button>
             </div>
             <div class="group-label">Page Setup</div>
           </div>
@@ -417,6 +419,16 @@
       <div class="menu list" id="orientation-menu">
         <button data-orient="portrait"><i data-lucide="rectangle-vertical"></i> Portrait</button>
         <button data-orient="landscape"><i data-lucide="rectangle-horizontal"></i> Landscape</button>
+      </div>
+      <div class="menu list" id="columns-menu">
+        <button data-columns="1"><b>One</b><small>Text runs across the page</small></button>
+        <button data-columns="2"><b>Two</b><small>Two columns</small></button>
+        <button data-columns="3"><b>Three</b><small>Three columns</small></button>
+      </div>
+      <div class="menu list" id="breaks-menu">
+        <button data-break="page"><b>Page</b><small>The text that follows starts on a new page</small></button>
+        <button data-break="nextPage"><b>Section Break: Next Page</b><small>A new section, starting on the next page</small></button>
+        <button data-break="continuous"><b>Section Break: Continuous</b><small>A new section, starting on the same page</small></button>
       </div>
       <div class="menu list" id="size-menu">
         <button data-size="8.5,11"><b>Letter</b><small>8.5" × 11"</small></button>
