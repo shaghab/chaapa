@@ -41,7 +41,14 @@ function objects(root: HTMLElement) {
     const outer = tb.parentElement
     if (a && outer?.classList.contains('text-box-anchor')) out.push({ outer, box: tb, a })
   }
-  return out
+  // A text box before what is inside it: moving the box moves its contents, so they are
+  // measured once it is in place.
+  const depth = (e: HTMLElement) => {
+    let n = 0
+    for (let p = e.parentElement?.closest('.text-box'); p && root.contains(p); p = p.parentElement?.closest('.text-box')) n++
+    return n
+  }
+  return out.map((o) => ({ o, d: depth(o.outer) })).sort((x, y) => x.d - y.d).map((x) => x.o)
 }
 
 export function setupFloats(ctx: FloatContext) {
