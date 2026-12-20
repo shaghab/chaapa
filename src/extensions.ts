@@ -1211,6 +1211,9 @@ function repeatDom(rep: Repeat): HTMLElement {
 type Line = { pos: number; top: number; bottom: number }
 
 const atNatural = (view: EditorView, natural: (y: number) => number) => (p: number) => {
+  // A floating picture is drawn away from its line: measure the text after it.
+  const doc = view.state.doc
+  for (let n = doc.nodeAt(p); n && n.type.name === 'image' && n.attrs.wrap && p < doc.content.size; n = doc.nodeAt(p)) p++
   const c = view.coordsAtPos(p, 1)
   return { top: natural(c.top), bottom: natural(c.bottom) }
 }

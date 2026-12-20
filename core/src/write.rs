@@ -303,6 +303,30 @@ fn regions<'a>(blocks: &'a [Value], last_page: &PageSetup, last_props: &'a Value
     out
 }
 
+/// The opening of a floating drawing, up to its extent: where it sits (an
+/// offset or an alignment, from the page, margin, column or paragraph) and
+/// whether it is behind the text.
+fn anchor_open(a: &Value, idx: u32, cx: i64, cy: i64) -> String {
+    let axis = |pos: &str, rel: &str, align: &str, rels: &[&str], default_rel: &str, aligns: &[&str], fallback: &str| {
+        let rel = a[rel].as_str().filter(|r| rels.contains(r)).unwrap_or(default_rel);
+        let inner = match (a[pos].as_f64(), a[align].as_str().filter(|x| aligns.contains(x))) {
+            (Some(off), _) => format!("<wp:posOffset>{}</wp:posOffset>", (off * 9525.0).round() as i64),
+            (None, Some(al)) => format!("<wp:align>{al}</wp:align>"),
+            (None, None) => fallback.to_string(),
+        };
+        (rel.to_string(), inner)
+    };
+    let side = a["align"].as_str().filter(|al| matches!(*al, "right" | "center")).unwrap_or("left");
+    let (rx, hx) = axis("posX", "relX", "alignX", &["page", "margin", "column"], "column", &["left", "center", "right"], &format!("<wp:align>{side}</wp:align>"));
+    let (ry, vy) = axis("posY", "relY", "alignY", &["page", "margin", "paragraph"], "paragraph", &["top", "center", "bottom"], "<wp:posOffset>0</wp:posOffset>");
+    let behind = a["wrap"] == "behind";
+    format!(
+        r#"<wp:anchor distT="0" distB="0" distL="114300" distR="114300" simplePos="0" relativeHeight="{}" behindDoc="{}" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="{rx}">{hx}</wp:positionH><wp:positionV relativeFrom="{ry}">{vy}</wp:positionV><wp:extent cx="{cx}" cy="{cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/>"#,
+        251658240 + idx,
+        behind as u8
+    )
+}
+
 fn carries_sect(b: &Value) -> bool {
     matches!(b["type"].as_str(), Some("paragraph" | "heading")) && !arr(b).is_empty()
 }
@@ -648,9 +672,22 @@ impl Writer {
         self.drawing_id += 1;
         let idx = self.drawing_id;
         let (cx, cy) = ((w * 9525.0).round() as i64, (h * 9525.0).round() as i64);
+        let a = &b["attrs"];
+        // Floating, it is anchored where the reader found it; in line, it sits in the text.
+        let (open, close) = match a["wrap"].as_str() {
+            Some(wrap @ ("square" | "topBottom" | "behind" | "front")) => {
+                let wrap = match wrap {
+                    "square" => r#"<wp:wrapSquare wrapText="bothSides"/>"#,
+                    "topBottom" => "<wp:wrapTopAndBottom/>",
+                    _ => "<wp:wrapNone/>",
+                };
+                (format!("{}{wrap}", anchor_open(a, idx, cx, cy)), "</wp:anchor>")
+            }
+            _ => (format!(r#"<wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="{cx}" cy="{cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/>"#), "</wp:inline>"),
+        };
         let _ = write!(
             self.body,
-            r#"<w:r><mc:AlternateContent><mc:Choice Requires="wps"><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="{cx}" cy="{cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:docPr id="{idx}" name="Text Box {idx}"/><wp:cNvGraphicFramePr/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:cNvSpPr txBox="1"/><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill><a:ln w="6350"><a:solidFill><a:srgbClr val="000000"/></a:solidFill></a:ln></wps:spPr><wps:txbx><w:txbxContent>{xml}</w:txbxContent></wps:txbx><wps:bodyPr rot="0" vert="horz" wrap="square" lIns="91440" tIns="45720" rIns="91440" bIns="45720" anchor="t" anchorCtr="0"><a:spAutoFit/></wps:bodyPr></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing></mc:Choice></mc:AlternateContent></w:r>"#
+            r#"<w:r><mc:AlternateContent><mc:Choice Requires="wps"><w:drawing>{open}<wp:docPr id="{idx}" name="Text Box {idx}"/><wp:cNvGraphicFramePr/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:cNvSpPr txBox="1"/><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill><a:ln w="6350"><a:solidFill><a:srgbClr val="000000"/></a:solidFill></a:ln></wps:spPr><wps:txbx><w:txbxContent>{xml}</w:txbxContent></wps:txbx><wps:bodyPr rot="0" vert="horz" wrap="square" lIns="91440" tIns="45720" rIns="91440" bIns="45720" anchor="t" anchorCtr="0"><a:spAutoFit/></wps:bodyPr></wps:wsp></a:graphicData></a:graphic>{close}</w:drawing></mc:Choice></mc:AlternateContent></w:r>"#
         );
     }
 
@@ -747,14 +784,7 @@ impl Writer {
             );
             return;
         };
-        let align = a["align"].as_str().filter(|al| matches!(*al, "right" | "center")).unwrap_or("left");
-        let behind = a["wrap"] == "behind";
-        let _ = write!(
-            self.body,
-            r#"<w:r><w:drawing><wp:anchor distT="0" distB="0" distL="114300" distR="114300" simplePos="0" relativeHeight="{}" behindDoc="{}" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="column"><wp:align>{align}</wp:align></wp:positionH><wp:positionV relativeFrom="paragraph"><wp:posOffset>0</wp:posOffset></wp:positionV><wp:extent cx="{cx}" cy="{cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/>{wrap}{graphic}</wp:anchor></w:drawing></w:r>"#,
-            251658240 + idx,
-            behind as u8
-        );
+        let _ = write!(self.body, r#"<w:r><w:drawing>{}{wrap}{graphic}</wp:anchor></w:drawing></w:r>"#, anchor_open(a, idx, cx, cy));
     }
 
     fn table(&mut self, t: &Value) {

@@ -519,3 +519,58 @@ fn a_word_section_without_references_is_linked() {
     // The last section has none of its own: linked, and numbered on.
     assert!(d["attrs"]["headers"].is_null() && d["attrs"]["pageStart"].is_null(), "{}", d["attrs"]);
 }
+
+#[test]
+fn floating_pictures_and_text_boxes_keep_their_place() {
+    let page = json!({"width": 8.5, "height": 11.0, "marginTop": 1.0, "marginRight": 1.0, "marginBottom": 1.0, "marginLeft": 1.0});
+    // A 1x1 PNG.
+    let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    let p = |t: &str| json!({"type": "paragraph", "content": [{"type": "text", "text": t}]});
+    let doc = json!({"type": "doc", "content": [
+        {"type": "paragraph", "content": [
+            {"type": "text", "text": "Logo"},
+            {"type": "image", "attrs": {"src": png, "width": 100, "height": 50, "wrap": "behind", "align": "left", "relX": "page", "posX": 300.5, "relY": "page", "posY": 200.0}},
+            {"type": "image", "attrs": {"src": png, "width": 80, "height": 40, "wrap": "square", "align": "right", "relX": "margin", "alignX": "right", "relY": "paragraph", "posY": 12.0}},
+        ]},
+        {"type": "textBox", "attrs": {"width": 150, "wrap": "front", "align": "left", "relX": "column", "posX": 50.0, "relY": "margin", "alignY": "bottom"}, "content": [p("Boxed")]},
+        {"type": "textBox", "attrs": {"width": 120}, "content": [p("In line")]},
+        p("End"),
+    ]});
+    let bytes = chaapa_core::json_to_docx(&json!({"doc": doc, "page": page})).unwrap();
+    let xml = part(&bytes, "word/document.xml");
+    assert!(xml.contains(r#"<wp:positionH relativeFrom="page"><wp:posOffset>2862263</wp:posOffset>"#), "{xml}");
+    assert!(xml.contains(r#"behindDoc="1""#) && xml.contains(r#"<wp:positionH relativeFrom="margin"><wp:align>right</wp:align>"#));
+    assert!(xml.contains(r#"<wp:positionV relativeFrom="margin"><wp:align>bottom</wp:align>"#));
+    assert_eq!(xml.matches("<wp:anchor ").count(), 3, "{xml}");
+    assert_eq!(xml.matches("<wp:inline ").count(), 1);
+
+    let back = chaapa_core::docx_to_json(&bytes).unwrap();
+    let d = &back["doc"];
+    let imgs = find(d, "image");
+    assert_eq!(imgs.len(), 2);
+    let a = &imgs[0]["attrs"];
+    assert_eq!((a["wrap"].as_str(), a["relX"].as_str(), a["relY"].as_str()), (Some("behind"), Some("page"), Some("page")));
+    assert_eq!((a["posX"].as_f64(), a["posY"].as_f64()), (Some(300.5), Some(200.0)));
+    let b = &imgs[1]["attrs"];
+    assert_eq!((b["wrap"].as_str(), b["align"].as_str(), b["alignX"].as_str(), b["posY"].as_f64()), (Some("square"), Some("right"), Some("right"), Some(12.0)));
+    let boxes = find(d, "textBox");
+    assert_eq!(boxes.len(), 2);
+    let t = &boxes[0]["attrs"];
+    assert_eq!((t["wrap"].as_str(), t["relX"].as_str(), t["posX"].as_f64(), t["relY"].as_str(), t["alignY"].as_str()), (Some("front"), Some("column"), Some(50.0), Some("margin"), Some("bottom")));
+    assert!(boxes[1]["attrs"]["wrap"].is_null(), "{}", boxes[1]["attrs"]);
+    // And again, unchanged.
+    let again = chaapa_core::docx_to_json(&chaapa_core::json_to_docx(&back).unwrap()).unwrap();
+    assert_eq!(find(&again["doc"], "image"), imgs);
+    assert_eq!(find(&again["doc"], "textBox"), boxes);
+}
+
+#[test]
+fn a_vml_text_box_keeps_its_place() {
+    let body = r#"<w:p><w:r><w:pict><v:shape xmlns:v="urn:schemas-microsoft-com:vml" style="position:absolute;margin-left:36pt;margin-top:1in;width:150pt;height:50pt;z-index:-1;mso-position-horizontal-relative:page;mso-position-vertical-relative:margin"><v:textbox><w:txbxContent><w:p><w:r><w:t>Old box</w:t></w:r></w:p></w:txbxContent></v:textbox><w10:wrap xmlns:w10="urn:schemas-microsoft-com:office:word" type="none"/></v:shape></w:pict></w:r></w:p>"#;
+    let r = chaapa_core::docx_to_json(&docx(body, None)).unwrap();
+    let boxes = find(&r["doc"], "textBox");
+    assert_eq!(boxes.len(), 1);
+    let a = &boxes[0]["attrs"];
+    assert_eq!((a["wrap"].as_str(), a["relX"].as_str(), a["relY"].as_str()), (Some("behind"), Some("page"), Some("margin")));
+    assert_eq!((a["posX"].as_f64(), a["posY"].as_f64(), a["width"].as_i64()), (Some(48.0), Some(96.0), Some(200)));
+}

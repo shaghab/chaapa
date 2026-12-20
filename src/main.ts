@@ -21,6 +21,7 @@ import {
   WordDocument, Field, Footnote, CommentMark, Insertion, Deletion, TrackChanges, TextBox, WordImage, Endnotes, LineMetrics,
   review, resolveChanges, collectChanges, lineFactor, clearLineFactors, refreshFields,
 } from './features'
+import { setupFloats } from './floats'
 import { setupChrome, initials, type SubKind } from './chrome'
 
 // ================================================================ state
@@ -107,6 +108,7 @@ const pagination = createPagination(
     paper.style.setProperty('--pages', String(info.pages))
     paper.style.setProperty('--sheets-h', `${info.geoms.reduce((a, g) => a + g.height, 0)}px`)
     chrome?.render(info)
+    placeFloats()
     window.dispatchEvent(new Event('chaapa:layouted'))
     scheduleUI()
   },
@@ -156,7 +158,15 @@ let subKind: SubKind | null = null
 const ed = () => subEditor ?? editor
 
 const me = { name: 'Author', initials: 'A' }
+// Floating pictures and text boxes: placed after each layout and change. Wrapped
+// ones moved by their offsets change where text goes, so the pages are laid out again.
+let floats: ReturnType<typeof setupFloats> | null = null
+let floatFrame = 0
+function placeFloats() {
+  if (floats?.place()) window.dispatchEvent(new Event('chaapa:relayout'))
+}
 const chrome = setupChrome({
+  placeStatic: (root, page) => floats?.placeStatic(root, page),
   editor,
   paper,
   page: () => app.page,
@@ -167,6 +177,8 @@ const chrome = setupChrome({
   onSubEditor: (sub, kind) => {
     subEditor?.off('transaction', scheduleUI)
     subEditor?.off('update', markDirty)
+    if (subEditor) floats?.untrack(subEditor)
+    if (sub) floats?.track(sub)
     subEditor = sub
     subKind = kind
     sub?.on('transaction', scheduleUI)
@@ -174,6 +186,12 @@ const chrome = setupChrome({
     sub?.on('update', markDirty)
     scheduleUI()
   },
+})
+
+floats = setupFloats({ paper, zoom: zoomScale, info: () => chrome.info(), pageAt: (y) => chrome.pageAt(y) })
+floats.track(editor)
+editor.on('transaction', () => {
+  if (!floatFrame) floatFrame = requestAnimationFrame(() => ((floatFrame = 0), placeFloats()))
 })
 
 function insertImageFiles(files?: FileList | null) {
@@ -865,17 +883,24 @@ document.addEventListener('mousedown', (e) => {
 })
 $$('[data-cmd]').forEach((b) => b.addEventListener('click', () => void commands[b.dataset.cmd!]?.()))
 $$('[data-style]').forEach((b) => b.addEventListener('click', () => setStyle(b.dataset.style!)))
+/** The floating object the Picture tab acts on: a selected picture, or the text box the cursor is in. */
+const floatType = () => (ed().isActive('image') ? 'image' : 'textBox')
+const NO_POSITION = { posX: null, posY: null, relX: null, relY: null, alignX: null, alignY: null }
 $$('[data-wrap]').forEach((b) =>
   b.addEventListener('click', () => {
+    const type = floatType()
     const wrap = b.dataset.wrap === 'inline' ? null : b.dataset.wrap
-    const align = wrap ? ed().getAttributes('image').align ?? (wrap === 'topBottom' ? 'center' : 'right') : null
-    ed().chain().focus().updateAttributes('image', { wrap, align }).run()
+    const align = wrap ? ed().getAttributes(type).align ?? (wrap === 'topBottom' ? 'center' : 'right') : null
+    // In line with the text, it has no place on the page.
+    ed().chain().focus().updateAttributes(type, wrap ? { wrap, align } : { wrap, align, ...NO_POSITION }).run()
   }),
 )
 $$('[data-img-align]').forEach((b) =>
   b.addEventListener('click', () => {
-    const a = ed().getAttributes('image')
-    ed().chain().focus().updateAttributes('image', { align: b.dataset.imgAlign, wrap: a.wrap ?? 'square' }).run()
+    const type = floatType()
+    const a = ed().getAttributes(type)
+    // Left, center or right of the column replaces an exact offset across the page.
+    ed().chain().focus().updateAttributes(type, { align: b.dataset.imgAlign, wrap: a.wrap ?? 'square', posX: null, alignX: null, relX: null }).run()
   }),
 )
 
@@ -1411,10 +1436,10 @@ function updateUI() {
   const inTable = ed().isActive('table')
   contextualTab('table', inTable)
   if (inTable) $('[data-cmd="keepRow"]').classList.toggle('on', !!selectedRows()[0]?.node.attrs.cantSplit)
-  const picture = ed().isActive('image')
+  const picture = ed().isActive('image') || ed().isActive('textBox')
   contextualTab('picture', picture)
   if (picture) {
-    const a = ed().getAttributes('image')
+    const a = ed().getAttributes(floatType())
     $$('[data-wrap]').forEach((b) => b.classList.toggle('on', (a.wrap ?? 'inline') === b.dataset.wrap))
     $$('[data-img-align]').forEach((b) => b.classList.toggle('on', !!a.wrap && (a.align ?? 'left') === b.dataset.imgAlign))
   }

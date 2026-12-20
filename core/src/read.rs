@@ -1176,11 +1176,106 @@ impl Ctx {
             let (wrap, align) = self.float_layout(&anchor, size.map(|s| s.0 as f64 * 15.0).unwrap_or(0.0));
             attrs.insert("wrap".into(), json!(wrap));
             attrs.insert("align".into(), json!(align));
+            attrs.extend(Self::anchor_position(&anchor));
+        } else if let Some(vml) = Self::vml_float(n) {
+            attrs.extend(vml);
         }
         Some(json!({"type": "image", "attrs": attrs}))
     }
 
-    /// Wrapping style and horizontal side of a floating (anchored) drawing.
+    /// Where an anchored drawing sits: an offset (px) or alignment on each axis, and
+/// what it is measured from.
+fn anchor_position(anchor: &Node) -> Map<String, Value> {
+    let mut out = Map::new();
+    for (tag, rel_key, pos_key, align_key, rels, default_rel) in [
+        ("positionH", "relX", "posX", "alignX", &["page", "margin", "column", "character", "leftMargin", "rightMargin", "insideMargin", "outsideMargin"][..], "column"),
+        ("positionV", "relY", "posY", "alignY", &["page", "margin", "paragraph", "line", "topMargin", "bottomMargin", "insideMargin", "outsideMargin"][..], "paragraph"),
+    ] {
+        let Some(p) = child(anchor, tag) else { continue };
+        let rel = attr(&p, "relativeFrom").filter(|r| rels.contains(r)).unwrap_or(default_rel);
+        // The editor measures from the page, its margins, the column or the paragraph.
+        let rel = match rel {
+            "leftMargin" | "rightMargin" | "insideMargin" | "outsideMargin" if tag == "positionH" => "page",
+            "topMargin" | "bottomMargin" | "insideMargin" | "outsideMargin" => "page",
+            "character" => "column",
+            "line" => "paragraph",
+            r => r,
+        };
+        out.insert(rel_key.into(), json!(rel));
+        if let Some(off) = child(&p, "posOffset").and_then(|o| num(o.text())) {
+            out.insert(pos_key.into(), json!((off / 9525.0 * 100.0).round() / 100.0));
+        } else if let Some(al) = child(&p, "align").and_then(|a| a.text()) {
+            let al = match al {
+                "right" | "outside" | "bottom" => if tag == "positionH" { "right" } else { "bottom" },
+                "center" => "center",
+                _ => if tag == "positionH" { "left" } else { "top" },
+            };
+            out.insert(align_key.into(), json!(al));
+        }
+    }
+    out
+}
+
+/// A VML shape's floating position, from its style (`position:absolute; margin-left: ...`).
+fn vml_float(n: &Node) -> Option<Map<String, Value>> {
+    let shape = n.descendants().find(|d| d.is_element() && matches!(name(d), "shape" | "rect" | "roundrect") && attr(d, "style").is_some())?;
+    let style = attr(&shape, "style")?;
+    let get = |k: &str| style.split(';').find_map(|kv| kv.split_once(':').filter(|(a, _)| a.trim().eq_ignore_ascii_case(k)).map(|(_, v)| v.trim().to_string()));
+    if !get("position").is_some_and(|p| p.eq_ignore_ascii_case("absolute")) {
+        return None;
+    }
+    let len = |v: Option<String>| -> Option<f64> {
+        let v = v?;
+        let (n, unit) = v.trim().split_at(v.trim().find(|c: char| c.is_ascii_alphabetic()).unwrap_or(v.trim().len()));
+        let n: f64 = n.trim().parse().ok()?;
+        Some(match unit {
+            "pt" => n * 4.0 / 3.0,
+            "in" => n * 96.0,
+            "cm" => n * 96.0 / 2.54,
+            "mm" => n * 96.0 / 25.4,
+            "px" | "" => n,
+            _ => return None,
+        })
+    };
+    let mut out = Map::new();
+    let wrap = n.descendants().find(|d| d.is_element() && name(d) == "wrap").and_then(|w| attr(&w, "type").map(str::to_string));
+    let z: f64 = get("z-index").and_then(|z| z.parse().ok()).unwrap_or(0.0);
+    let wrap = match wrap.as_deref() {
+        Some("topAndBottom") => "topBottom",
+        Some("square" | "tight" | "through") => "square",
+        _ if z < 0.0 => "behind",
+        _ => "front",
+    };
+    out.insert("wrap".into(), json!(wrap));
+    let rel = |k: &str, default: &str, page: &[&str]| match get(k).as_deref() {
+        Some(r) if page.contains(&r) => "page".to_string(),
+        Some("margin") => "margin".to_string(),
+        _ => default.to_string(),
+    };
+    out.insert("relX".into(), json!(rel("mso-position-horizontal-relative", "column", &["page", "left-margin-area", "right-margin-area", "inner-margin-area", "outer-margin-area"])));
+    out.insert("relY".into(), json!(rel("mso-position-vertical-relative", "paragraph", &["page", "top-margin-area", "bottom-margin-area", "inner-margin-area", "outer-margin-area"])));
+    match get("mso-position-horizontal").as_deref() {
+        Some(al @ ("left" | "center" | "right")) => {
+            out.insert("alignX".into(), json!(al));
+        }
+        _ => {
+            out.insert("posX".into(), json!((len(get("margin-left")).unwrap_or(0.0) * 100.0).round() / 100.0));
+        }
+    }
+    match get("mso-position-vertical").as_deref() {
+        Some(al @ ("top" | "center" | "bottom")) => {
+            out.insert("alignY".into(), json!(al));
+        }
+        _ => {
+            out.insert("posY".into(), json!((len(get("margin-top")).unwrap_or(0.0) * 100.0).round() / 100.0));
+        }
+    }
+    let side = if out.get("alignX").and_then(|v| v.as_str()) == Some("right") { "right" } else if out.get("alignX").and_then(|v| v.as_str()) == Some("center") { "center" } else { "left" };
+    out.insert("align".into(), json!(side));
+    Some(out)
+}
+
+/// Wrapping style and horizontal side of a floating (anchored) drawing.
     fn float_layout(&self, anchor: &Node, width_twips: f64) -> (&'static str, &'static str) {
         let kid = |n: &str| child(anchor, n);
         let wrap = if kid("wrapTopAndBottom").is_some() {
@@ -1226,6 +1321,19 @@ impl Ctx {
         let mut attrs = Map::new();
         if let Some(w) = width.filter(|w| *w > 0) {
             attrs.insert("width".into(), json!(w));
+        }
+        // Floating: where it sits on the page, and how text wraps around it.
+        // (DrawingML first; a VML-only box says it in its style.)
+        let drawing = n.descendants().find(|d| d.is_element() && name(d) == "anchor" && d.ancestors().all(|a| name(&a) != "Fallback"));
+        if let Some(anchor) = drawing {
+            let (wrap, align) = self.float_layout(&anchor, width.unwrap_or(0) as f64 * 15.0);
+            attrs.insert("wrap".into(), json!(wrap));
+            attrs.insert("align".into(), json!(align));
+            attrs.extend(Self::anchor_position(&anchor));
+        } else if n.descendants().all(|d| !(d.is_element() && name(&d) == "inline")) {
+            if let Some(vml) = Self::vml_float(n) {
+                attrs.extend(vml);
+            }
         }
         Some(json!({"type": "textBox", "attrs": attrs, "content": blocks}))
     }

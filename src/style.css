@@ -435,3 +435,17 @@ button { font: inherit; color: inherit; }
 #pagenum-dialog .radio { display: flex; align-items: center; gap: 6px; }
 #pagenum-dialog .radio input[type='number'] { width: 70px; }
 .dialog select { height: 28px; border: 1px solid #c8c6c4; border-radius: 2px; padding: 0 4px; font: inherit; }
+
+/* Pictures and text boxes placed on the page (Behind Text, In Front of Text);
+   left and top come from the float-positions style sheet. */
+.ProseMirror .fl-anchor { position: relative; }
+.ProseMirror .wrap.fl-abs, .ProseMirror .text-box-anchor.fl-abs { float: none; margin: 0; }
+.ProseMirror .fl-abs:not(.text-box-anchor), .ProseMirror .text-box-anchor.fl-abs > .text-box { position: absolute; margin: 0; max-width: none; }
+.ProseMirror .text-box-anchor.fl-abs { position: relative; height: 0; width: auto; display: block; }
+.ProseMirror .fl-abs.wrap-behind:not(.text-box-anchor), .ProseMirror .text-box-anchor.wrap-behind > .text-box { z-index: -1; }
+.ProseMirror .fl-abs.wrap-front:not(.text-box-anchor), .ProseMirror .text-box-anchor.wrap-front > .text-box { z-index: 3; }
+.ProseMirror .text-box-anchor.wrap-front > .text-box, .ProseMirror .text-box-anchor.wrap-behind > .text-box { background: #fff; }
+.ProseMirror .fl-abs:not(.text-box-anchor), .ProseMirror .fl-abs:not(.text-box-anchor) img, .ProseMirror .text-box-anchor.fl-abs > .text-box { cursor: move; }
+.ProseMirror .text-box-anchor.fl-abs > .text-box > * { cursor: text; }
+.ProseMirror .fl-dragging { opacity: .7; }
+.ProseMirror .text-box-anchor.wrap > .text-box { margin-bottom: 0; }

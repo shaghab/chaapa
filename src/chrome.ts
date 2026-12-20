@@ -20,6 +20,8 @@ export interface ChromeContext {
   /** Something was typed that will become part of the document. */
   markDirty: () => void
   author: () => { name: string; initials: string }
+  /** Places the floating pictures and text boxes of a drawn header or footer. */
+  placeStatic?: (root: HTMLElement, page: number) => void
 }
 
 const px = (inches: number) => inches * 96
@@ -221,6 +223,7 @@ export function setupChrome(ctx: ChromeContext) {
     }
     layer.replaceChildren(...out)
     sheets.replaceChildren(...sheetEls)
+    for (const el of out) if (el.classList.contains('hf') && !el.classList.contains('editing')) ctx.placeStatic?.(el, Number(el.dataset.page))
     renderComments()
   }
 
