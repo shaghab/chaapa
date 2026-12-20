@@ -920,6 +920,17 @@ function layout(view: EditorView, lastPage: PageProps, zoom: number, notes: Note
         if (Math.abs(need - extra) < 0.5) break
         extra = need
       }
+      if (k === 0) {
+        if (s === 0 && chunkTop > pageStart + 0.5) {
+          // Not even a line fits below what is on this page: the columns start on the next one.
+          newPage({ pos: u.pos, kind: 'block', indent: indentOf(u.el), cols: 0 }, top)
+          chunkTop = top
+          continue
+        }
+        // Too tall for any page: it goes on its own page and runs on past its end.
+        k = 1
+        here = notesIn(s === 0 ? u.pos : startOf(s), startOf(s + 1))
+      }
       if (s + k >= items.length) {
         take(here)
         // A page break at the very end: what follows the columns starts a new page.
@@ -929,16 +940,6 @@ function layout(view: EditorView, lastPage: PageProps, zoom: number, notes: Note
           return
         }
         break
-      }
-      if (k === 0) {
-        if (s === 0 && chunkTop > pageStart + 0.5) {
-          // Not even a line fits below what is on this page: the columns start on the next one.
-          newPage({ pos: u.pos, kind: 'block', indent: indentOf(u.el), cols: 0 }, top)
-          chunkTop = top
-          continue
-        }
-        k = 1
-        here = notesIn(s === 0 ? u.pos : startOf(s), startOf(s + 1))
       }
       take(here)
       const it = items[s + k]

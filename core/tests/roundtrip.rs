@@ -398,3 +398,16 @@ fn columns_in_a_header_keep_their_text() {
     assert_eq!(t, ["in header"]);
     assert_eq!(block_types(&back["doc"]), ["paragraph"]);
 }
+
+#[test]
+fn tables_in_columns_get_one_columns_width() {
+    let cell = json!({"type": "tableCell", "attrs": {"colspan": 1, "rowspan": 1}, "content": [{"type": "paragraph"}]});
+    let table = json!({"type": "table", "content": [{"type": "tableRow", "content": [cell.clone(), cell]}]});
+    let doc = json!({"type": "doc", "content": [{"type": "columns", "attrs": {"count": 2, "space": 0.5}, "content": [table]}]});
+    let page = json!({"width": 8.5, "height": 11.0, "marginTop": 1.0, "marginRight": 1.0, "marginBottom": 1.0, "marginLeft": 1.0});
+    let bytes = chaapa_core::json_to_docx(&json!({"doc": doc, "page": page})).unwrap();
+    let back = chaapa_core::docx_to_json(&bytes).unwrap();
+    let total: f64 = find(&back["doc"], "tableCell").iter().filter_map(|c| c["attrs"]["colwidth"][0].as_f64()).sum();
+    // One column of 6.5" text with a 0.5" gap is 3" (288 px).
+    assert!(total > 0.0 && total <= 289.0, "table is {total}px wide");
+}

@@ -151,7 +151,10 @@ pub fn write_docx(doc: &Value, page: &PageSetup) -> Result<Vec<u8>, String> {
     let regions = regions(arr(doc), page);
     let n = regions.len();
     for (i, r) in regions.iter().enumerate() {
-        w.text_width = ((r.page.width - r.page.margin_left - r.page.margin_right) * 1440.0).max(1440.0);
+        // In columns, a table or picture has one column's width.
+        let text = r.page.width - r.page.margin_left - r.page.margin_right;
+        let cols = f64::from(r.cols.max(1));
+        w.text_width = (((text - r.space * (cols - 1.0)) / cols) * 1440.0).max(1440.0);
         let sect = sect_pr(r, &refs, title_pg && i == 0);
         let last = i + 1 == n;
         for (k, b) in r.blocks.iter().enumerate() {
