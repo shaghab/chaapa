@@ -415,3 +415,13 @@ button { font: inherit; color: inherit; }
   #page-layer .hf { opacity: 1; outline: 0; }
   #page-layer .hf::before { display: none; }
 }
+
+/* Table header rows repeated at the top of the pages a table goes on to. */
+.ProseMirror tr.page-spacer td { position: relative; }
+.ProseMirror .page-spacer table.repeat-head { position: absolute; bottom: 0; z-index: 2; margin: 0; background: #fff; pointer-events: none; }
+.ProseMirror .page-spacer.cell .cell-cover { height: calc(var(--mb) + var(--top) + var(--rep, 0px) + var(--gap)); }
+@media print {
+  .ProseMirror .page-spacer { height: calc(var(--top) + var(--rep, 0px)) !important; }
+  .ProseMirror .page-spacer.cell { height: auto !important; }
+  .ProseMirror .page-spacer.cell .cell-post { height: calc(var(--top) + var(--rep, 0px)); }
+}

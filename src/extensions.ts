@@ -463,7 +463,30 @@ export function createPagination(
  * mt, mb: the next page's top margin and this page's bottom margin; sw: this page's width.
  * page: the printed page size that follows, where sizes differ.
  */
-type Spacer = { pos: number; h: number; kind: 'block' | 'line' | 'row'; indent: number; cols: number; cell?: boolean; mt: number; mb: number; sw: number; page?: string }
+/** Header rows of a table, drawn again at the top of a page the table goes on to. */
+type Repeat = { html: string; h: number; left: number; hash: number }
+type Spacer = {
+  pos: number
+  h: number
+  kind: 'block' | 'line' | 'row'
+  indent: number
+  cols: number
+  cell?: boolean
+  mt: number
+  mb: number
+  sw: number
+  page?: string
+  /** Room kept under the top margin for repeated header rows... */
+  rh?: number
+  /** ...and the rows themselves, on one spacer of the page. */
+  rep?: Repeat
+}
+
+const hashOf = (str: string) => {
+  let h = 0
+  for (let i = 0; i < str.length; i++) h = (Math.imul(h, 31) + str.charCodeAt(i)) | 0
+  return h
+}
 
 function layout(view: EditorView, lastPage: PageProps, zoom: number, notes: NoteSize[], onLayout: (info: PageInfo) => void): boolean {
   if (!view.dom.isConnected) return false
@@ -554,9 +577,9 @@ function layout(view: EditorView, lastPage: PageProps, zoom: number, notes: Note
   let pageStart = 0
   let noteH = 0
   const fill = (used: number, next: PageGeometry) => Math.max(0, Math.round(contentH - used)) + cur.marginBottom + PAGE_GAP + next.marginTop
-  const spacer = (s: Pick<Spacer, 'pos' | 'kind' | 'indent' | 'cols' | 'cell'>, used: number, next = secG): Spacer => ({
+  const spacer = (s: Pick<Spacer, 'pos' | 'kind' | 'indent' | 'cols' | 'cell' | 'rh' | 'rep'>, used: number, next = secG): Spacer => ({
     ...s,
-    h: fill(used, next),
+    h: fill(used, next) + (s.rh ?? 0),
     mt: next.marginTop,
     mb: cur.marginBottom,
     sw: cur.width,
@@ -575,9 +598,10 @@ function layout(view: EditorView, lastPage: PageProps, zoom: number, notes: Note
     noteH += noteCost(list)
     pageNotes[pageNotes.length - 1].push(...list.map((n) => n.pos))
   }
-  const newPage = (s: Pick<Spacer, 'pos' | 'kind' | 'indent' | 'cols'>, at: number, next = secG) => {
+  const newPage = (s: Pick<Spacer, 'pos' | 'kind' | 'indent' | 'cols' | 'rh' | 'rep'>, at: number, next = secG) => {
     wanted.push(spacer(s, at - pageStart, next))
-    pageStart = at
+    // Repeated header rows take the top of the new page.
+    pageStart = at - (s.rh ?? 0)
     startPage(next)
   }
 
@@ -631,8 +655,20 @@ function layout(view: EditorView, lastPage: PageProps, zoom: number, notes: Note
       const tall = (r: { top: number; bottom: number }) => r.bottom - r.top > contentH + 0.5
       if (rows.length) {
         const cols = (u.el.querySelector('tr') as HTMLTableRowElement | null)?.cells.length ?? 1
-        const before = (i: number, at: number) =>
-          i === 0 ? newPage({ pos: u.pos, kind: 'block', indent: indentOf(u.el), cols: 0 }, top) : newPage({ pos: rows[i].pos, kind: 'row', indent: indentOf(u.el), cols }, at)
+        // Header rows (the rows at the top made only of header cells) repeat on each
+        // page the table goes on to, as Word's "Repeat as header row" does.
+        let heads = 0
+        while (heads < rows.length && rows[heads].node.childCount && allHeader(rows[heads].node)) heads++
+        const tableEl = u.el.matches('table') ? u.el : u.el.querySelector<HTMLElement>('table')
+        const repeat = heads > 0 && heads < rows.length && tableEl ? headerClone(tableEl, rows.slice(0, heads), rows[heads].top - rows[0].top, tableEl.getBoundingClientRect().width / zoom, zoom) : null
+        /** The header rows to repeat above row `i` on a new page, if any; `left` is the table's left from the spacer's. */
+        const repFor = (i: number, left: number): Repeat | undefined =>
+          repeat && i >= heads && repeat.h < contentH / 2 ? { ...repeat, left } : undefined
+        const before = (i: number, at: number) => {
+          if (i === 0) return newPage({ pos: u.pos, kind: 'block', indent: indentOf(u.el), cols: 0 }, top)
+          const rep = repFor(i, 0)
+          newPage({ pos: rows[i].pos, kind: 'row', indent: indentOf(u.el), cols, rh: rep?.h, rep }, at)
+        }
         rows.forEach((row, i) => {
           const end = i + 1 < rows.length ? rows[i + 1].pos : u.end
           const list = notesIn(row.pos, end)
@@ -643,11 +679,11 @@ function layout(view: EditorView, lastPage: PageProps, zoom: number, notes: Note
           // Kept together: the whole row moves on, unless it can't fit on any page.
           if (row.node.attrs.cantSplit && !tall(row)) return (before(i, row.top), place())
           // Otherwise it breaks across the pages, as Word allows by default.
-          if (splitRow(row)) return overflow(rowBottom)
+          if (splitRow(row, (left) => repFor(i, left))) return overflow(rowBottom)
           // Nothing of it fits on this page: start it on the next one.
           before(i, row.top)
           if (fits(rowBottom, list)) return place()
-          splitRow(row)
+          splitRow(row, (left) => repFor(i, left))
           overflow(rowBottom)
         })
         continue
@@ -664,7 +700,8 @@ function layout(view: EditorView, lastPage: PageProps, zoom: number, notes: Note
      * they take is kept free above them. Returns false, changing nothing, when
      * none of the row's text fits on the current page.
      */
-    function splitRow(row: { pos: number; node: PMNode; el: HTMLElement; top: number; bottom: number }): boolean {
+    function splitRow(row: { pos: number; node: PMNode; el: HTMLElement; top: number; bottom: number }, repAt: (left: number) => Repeat | undefined): boolean {
+      const tableLeft = indentOf(row.el.closest('table') ?? row.el)
       type Piece = { pos: number; end: number; el: HTMLElement; text: boolean; top: number; bottom: number }
       type Cut = { pos: number; kind: 'block' | 'line'; at: number; el: HTMLElement } | 'overflow' | null
       type Cell = { nat: (y: number) => number; pieces: Piece[]; refs: (NoteSize & { y: number })[]; start: number; pages: number }
@@ -741,13 +778,19 @@ function layout(view: EditorView, lastPage: PageProps, zoom: number, notes: Note
         }
         take(here)
         const next: Cell[] = []
+        // Header rows repeat above the cut cells, unless one of them runs on uncut.
+        const rh = cuts.includes('overflow') ? 0 : (repAt(0)?.h ?? 0)
+        let drawn = false
         active.forEach((c, k) => {
           const cut = cuts[k]
           if (cut === null) return
           if (cut === 'overflow') c.start += contentH
           else {
-            wanted.push(spacer({ pos: cut.pos, kind: cut.kind, indent: indentOf(cut.el), cols: 0, cell: true }, cut.at - c.start))
-            c.start = cut.at
+            const indent = indentOf(cut.el)
+            const rep = rh && !drawn ? repAt(tableLeft - indent) : undefined
+            if (rep) drawn = true
+            wanted.push(spacer({ pos: cut.pos, kind: cut.kind, indent, cols: 0, cell: true, rh: rh || undefined, rep }, cut.at - c.start))
+            c.start = cut.at - rh
           }
           c.pages++
           next.push(c)
@@ -962,7 +1005,9 @@ function layout(view: EditorView, lastPage: PageProps, zoom: number, notes: Note
     }
   }
 
-  const sig = wanted.map((w) => `${w.kind}${w.cell ? 'c' : ''}${w.pos}:${w.h}:${Math.round(w.indent)}:${w.mt}:${w.mb}:${w.sw}:${w.page ?? ''}`).join(',')
+  const keyOf = (w: Spacer) =>
+    `${w.kind}${w.cell ? 'c' : ''}-${w.pos}-${w.h}-${Math.round(w.indent)}-${w.mt}-${w.mb}-${w.sw}-${w.page ?? ''}-${w.rh ?? 0}-${w.rep ? `${w.rep.hash}:${Math.round(w.rep.left)}` : ''}`
+  const sig = wanted.map(keyOf).join(',')
   let y = 0
   const geoms = pages.map((g) => {
     const out = { ...g, top: y }
@@ -974,7 +1019,7 @@ function layout(view: EditorView, lastPage: PageProps, zoom: number, notes: Note
   const decos = wanted.map((w) =>
     Decoration.widget(w.pos, () => spacerDom(w), {
       side: -1,
-      key: `ps-${w.kind}${w.cell ? 'c' : ''}-${w.pos}-${w.h}-${Math.round(w.indent)}-${w.mt}-${w.mb}-${w.sw}-${w.page ?? ''}`,
+      key: `ps-${keyOf(w)}`,
       ignoreSelection: true,
     }),
   )
@@ -1001,7 +1046,7 @@ function blockPieces(view: EditorView, parent: PMNode, parentPos: number) {
 function spacerDom(w: Spacer): HTMLElement {
   const gap = document.createElement('div')
   gap.className = 'page-gap'
-  gap.style.bottom = `${w.mt}px`
+  gap.style.bottom = `${w.mt + (w.rh ?? 0)}px`
   gap.style.height = `${PAGE_GAP}px`
   let el: HTMLElement
   if (w.kind === 'row') {
@@ -1010,10 +1055,12 @@ function spacerDom(w: Spacer): HTMLElement {
     td.colSpan = Math.max(1, w.cols)
     td.appendChild(gap)
     el.appendChild(td)
+    if (w.rep) td.appendChild(repeatDom(w.rep))
   } else {
     el = document.createElement(w.kind === 'line' ? 'span' : 'div')
     el.appendChild(gap)
   }
+  if (w.rep && w.kind !== 'row') el.appendChild(repeatDom(w.rep))
   if (w.cell) {
     // The cell's borders would run on through the bottom and top margins: cover them.
     // Printed, the cut is a block filling the rest of the sheet, then a page break.
@@ -1031,9 +1078,49 @@ function spacerDom(w: Spacer): HTMLElement {
   el.style.height = `${w.h}px`
   el.style.setProperty('--indent', `${w.indent}px`)
   el.style.setProperty('--top', `${w.mt}px`)
+  el.style.setProperty('--rep', `${w.rh ?? 0}px`)
   el.style.setProperty('--sw', `${w.sw}px`)
   if (w.page) el.style.setProperty('page', w.page)
   return el
+}
+
+const allHeader = (row: PMNode) => {
+  let all = true
+  row.forEach((c) => (all &&= c.type.name === 'tableHeader'))
+  return all
+}
+
+/** A copy of a table's header rows, to draw at the top of the pages it goes on to. */
+function headerClone(table: HTMLElement, rows: { el: HTMLElement }[], h: number, width: number, zoom: number): Repeat {
+  const t = table.cloneNode(false) as HTMLElement
+  const cg = table.querySelector(':scope > colgroup')
+  if (cg) t.appendChild(cg.cloneNode(true))
+  const body = t.appendChild(document.createElement('tbody'))
+  for (const r of rows) {
+    const tr = body.appendChild(r.el.cloneNode(true)) as HTMLTableRowElement
+    // Each cell at its measured width, or a word could wrap differently in the copy.
+    Array.from((r.el as HTMLTableRowElement).cells).forEach((c, i) => {
+      const w = `${c.getBoundingClientRect().width / zoom}px`
+      const cc = tr.cells[i]
+      if (cc) (cc.style.width = w), (cc.style.minWidth = w), (cc.style.maxWidth = w)
+    })
+  }
+  for (const e of t.querySelectorAll('.page-spacer')) e.remove()
+  for (const e of t.querySelectorAll('.selectedCell, .ProseMirror-selectednode')) e.classList.remove('selectedCell', 'ProseMirror-selectednode')
+  for (const e of t.querySelectorAll('[contenteditable]')) e.removeAttribute('contenteditable')
+  t.classList.add('repeat-head')
+  t.style.width = `${width}px`
+  const html = t.outerHTML
+  return { html, h, left: 0, hash: hashOf(html) }
+}
+
+function repeatDom(rep: Repeat): HTMLElement {
+  const tpl = document.createElement('template')
+  tpl.innerHTML = rep.html
+  const t = tpl.content.firstElementChild as HTMLElement
+  t.style.left = `${rep.left}px`
+  t.setAttribute('aria-hidden', 'true')
+  return t
 }
 
 type Line = { pos: number; top: number; bottom: number }
