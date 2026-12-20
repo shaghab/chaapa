@@ -157,7 +157,12 @@ export function setupFloats(ctx: FloatContext) {
   /** Places the objects of every editor; returns true if anything moved. */
   function place(): boolean {
     let next = ''
-    for (const r of roots) if (r.isConnected) next += rulesFor(r)
+    for (const r of roots) {
+      if (!r.isConnected) continue
+      next += rulesFor(r)
+      // The endnotes after the text, as drawn (not one open in an editor).
+      for (const n of r.querySelectorAll<HTMLElement>(':scope > .endnotes > .note')) if (!n.querySelector('.ProseMirror')) placeStatic(n, ctx.pageAt(rect(n).y))
+    }
     if (next === css) return false
     css = next
     sheet.textContent = css
@@ -179,7 +184,13 @@ export function setupFloats(ctx: FloatContext) {
         const cb = rect(o.box === o.outer ? t.para : o.outer)
         o.box.style.left = `${t.x - cb.x}px`
         o.box.style.top = `${t.y - cb.y}px`
-      } else o.outer.setAttribute('style', `${o.outer.getAttribute('style') ?? ''};${floatMargins(o, t)}`)
+      } else {
+        // Set, not added to, so placing the same drawing again changes nothing.
+        for (const d of floatMargins(o, t).split(';')) {
+          const [k, v] = d.split(':')
+          if (k && v) o.outer.style.setProperty(k, v)
+        }
+      }
     }
   }
 

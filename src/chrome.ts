@@ -209,6 +209,7 @@ export function setupChrome(ctx: ChromeContext) {
       if (notes.length) {
         const box = document.createElement('div')
         box.className = 'page-notes ProseMirror'
+        box.dataset.page = String(i)
         box.style.left = `${g.ml}px`
         box.style.width = `${g.W - g.ml - g.mr}px`
         box.style.top = `calc(${pageBottom} - ${g.mb}px)`
@@ -223,7 +224,11 @@ export function setupChrome(ctx: ChromeContext) {
     }
     layer.replaceChildren(...out)
     sheets.replaceChildren(...sheetEls)
-    for (const el of out) if (el.classList.contains('hf') && !el.classList.contains('editing')) ctx.placeStatic?.(el, Number(el.dataset.page))
+    for (const el of out) {
+      if (el.classList.contains('hf') && !el.classList.contains('editing')) ctx.placeStatic?.(el, Number(el.dataset.page))
+      // A note's text as drawn, not the one open in an editor (that one is placed as it is edited).
+      else if (el.classList.contains('page-notes')) for (const n of el.querySelectorAll<HTMLElement>(':scope > .note')) if (!n.querySelector('.ProseMirror')) ctx.placeStatic?.(n, Number(el.dataset.page))
+    }
     renderComments()
   }
 
