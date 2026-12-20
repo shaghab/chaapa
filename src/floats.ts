@@ -91,14 +91,17 @@ export function setupFloats(ctx: FloatContext) {
     const i = page ?? ctx.pageAt(pr.y)
     const g = pageBox(i)
     const size = rect(o.box)
-    // The column: a table cell's or a columns block's text, or else the page's margins.
-    const cell = para.closest<HTMLElement>('td, th')
+    // The column: a table cell's or text box's text, a columns block's, or else the page's margins.
+    const cell = para.closest<HTMLElement>('td, th, .text-box')
     const inCols = para.closest('.columns')
     let col = { x: g.marginLeft, w: g.width - g.marginLeft - g.marginRight }
     if (cell) {
       const c = rect(cell)
       const cs = getComputedStyle(cell)
-      col = { x: c.x + parseFloat(cs.paddingLeft), w: c.w - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight) }
+      // A text box's border is inside its box; a cell's is shared with its neighbours.
+      const bl = cell.classList.contains('text-box') ? parseFloat(cs.borderLeftWidth) || 0 : 0
+      const br = cell.classList.contains('text-box') ? parseFloat(cs.borderRightWidth) || 0 : 0
+      col = { x: c.x + bl + parseFloat(cs.paddingLeft), w: c.w - bl - br - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight) }
     } else if (inCols) col = { x: pr.x, w: pr.w }
     const along = (base: number, area: number, w: number, al: string | null) => (al === 'center' || al === 'middle' ? base + (area - w) / 2 : al === 'right' || al === 'bottom' ? base + area - w : base)
     // A margin's own area: the strip between the page edge and the text (inside and
