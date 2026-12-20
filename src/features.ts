@@ -89,6 +89,8 @@ export const Footnote = Node.create({
       },
       renderHTML: (a) => ({ 'data-content': JSON.stringify(a.content ?? []) }),
     },
+    // A Markdown file's own name for the note ([^label]).
+    label: { default: null, parseHTML: (el) => el.getAttribute('data-label'), renderHTML: (a) => (a.label ? { 'data-label': a.label } : {}) },
   }),
   parseHTML: () => [{ tag: 'sup[data-note]' }],
   renderHTML: ({ HTMLAttributes }) => ['sup', mergeAttributes(HTMLAttributes, { class: 'note-ref' })],
@@ -416,6 +418,8 @@ export const WordImage = Image.extend({
       // Original EMF/WMF bytes (base64), saved back unchanged.
       original: { default: null, renderHTML: () => ({}), parseHTML: () => null },
       originalType: { default: null, renderHTML: () => ({}), parseHTML: () => null },
+      // A Markdown file's own path (or address) for the picture, written back as it was.
+      file: { default: null, renderHTML: () => ({}), parseHTML: () => null },
     }
   },
   addProseMirrorPlugins() {

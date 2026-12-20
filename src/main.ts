@@ -10,7 +10,7 @@ import TextAlign from '@tiptap/extension-text-align'
 import Subscript from '@tiptap/extension-subscript'
 import Superscript from '@tiptap/extension-superscript'
 import { Table, TableHeader } from '@tiptap/extension-table'
-import { NodeRange, type Node as PMNode } from '@tiptap/pm/model'
+import { Fragment, NodeRange, Slice, type Node as PMNode } from '@tiptap/pm/model'
 import { createIcons, icons } from './icons'
 import * as api from './api'
 import type { PageSetup } from './api'
@@ -48,6 +48,10 @@ const app = {
   pages: 1,
   /** Pageless view (Word's Web Layout): one continuous sheet. */
   pageless: false,
+  /** The file's format: a Markdown file can't keep fonts, colours, page layout... */
+  format: 'docx' as api.Format,
+  /** A Markdown file as read (or last saved), handed back on saving. */
+  md: null as any,
   fontColor: '#ff0000',
   highlight: '#ffff00',
 }
@@ -130,6 +134,7 @@ const editor = new Editor({
   editorProps: {
     attributes: { spellcheck: 'true', 'aria-label': 'Document' },
     handlePaste: (_view, event) => insertImageFiles(event.clipboardData?.files),
+    transformPasted: (slice) => (app.format === 'md' ? markdownSlice(slice) : slice),
     handleDrop: (_view, event) => insertImageFiles((event as DragEvent).dataTransfer?.files),
     handleClick: (_view, _pos, event) => {
       const a = (event.target as HTMLElement).closest('a')
@@ -290,6 +295,9 @@ async function newDocument() {
   app.name = `Document${untitledCount}`
   app.dirty = false
   app.page = { ...DEFAULT_PAGE }
+  app.format = 'docx'
+  app.md = null
+  setMarkdownMode(false)
   setView(false)
   applyPage()
   loadDocument({ type: 'doc', content: [{ type: 'paragraph' }] })
@@ -305,6 +313,9 @@ async function openDocument(path?: string) {
     app.path = opened.path
     app.name = opened.name
     app.page = { ...DEFAULT_PAGE, ...opened.page }
+    app.format = opened.format ?? 'docx'
+    app.md = opened.md ?? null
+    setMarkdownMode(app.format === 'md')
     setView(opened.view === 'pageless')
     applyPage()
     loadDocument(await renderMetafiles(opened.doc))
@@ -319,6 +330,8 @@ async function openDocument(path?: string) {
 
 async function saveDocument(saveAs: boolean): Promise<boolean> {
   try {
+    const target = await api.saveTarget(saveAs, app.path, app.name, app.format)
+    if (!target) return false
     showBusy(true)
     // An open header, footer or note editor holds edits the document doesn't have yet.
     chrome.flush()
@@ -326,13 +339,40 @@ async function saveDocument(saveAs: boolean): Promise<boolean> {
     const revision = app.revision
     const json = editor.getJSON()
     const page = { ...app.page }
-    const doc = await normalizeImages(json)
-    const saved = await api.save(saveAs ? null : app.path, app.name, { doc, page, view: app.pageless ? 'pageless' : 'print' })
-    if (!saved) return false
+    const toMarkdown = target.format === 'md' && app.format !== 'md'
+    if (toMarkdown) {
+      // As Word does for plain text: say what will be lost, and let the user change their mind.
+      const losses = await api.markdownLosses(json)
+      if (losses.length) {
+        showBusy(false)
+        const go = await api.askToContinue(
+          `Markdown can't keep some of this document: ${losses.join(', ')}.\n\nSave it as Markdown anyway? The document you have open will then be the Markdown file.`,
+          'Save as Markdown',
+        )
+        if (!go) return false
+        showBusy(true)
+      }
+    }
+    // Markdown keeps a picture's own file (or web address); Word needs the picture itself.
+    const doc = target.format === 'md' ? json : await normalizeImages(json)
+    const saved = await api.save(target, { doc, page, view: app.pageless ? 'pageless' : 'print', md: target.format === 'md' && app.format === 'md' ? app.md : null })
     app.path = saved.path ?? app.path
     app.name = saved.name
+    if (saved.format === 'md' && saved.reread) {
+      app.md = saved.reread.md
+      // Turned into Markdown: show what the file now holds.
+      if (toMarkdown) {
+        loadDocument(saved.reread.doc)
+        setView(true)
+      }
+    }
+    if (saved.format !== app.format) {
+      app.format = saved.format
+      if (saved.format !== 'md') app.md = null
+      setMarkdownMode(saved.format === 'md')
+    }
     // Only mark clean if nothing changed since the snapshot.
-    if (app.revision === revision) app.dirty = false
+    if (app.revision === revision || toMarkdown) app.dirty = false
     updateTitle()
     return true
   } catch (e) {
@@ -427,6 +467,56 @@ function toPng(src: string): Promise<string> {
 }
 
 // ================================================================ page setup & zoom
+
+// ================================================================ Markdown mode
+
+/** What a Markdown file can't keep: its buttons are turned off for one. */
+const MD_OFF = new Set([
+  'alignLeft', 'alignCenter', 'alignRight', 'alignJustify', 'fontColor', 'highlight', 'growFont', 'shrinkFont',
+  'header', 'footer', 'gotoHeader', 'gotoFooter', 'pageNumber', 'pageXofY', 'formatPageNumbers', 'titlePage', 'evenOdd', 'linkPrev',
+  'textBox', 'endnote', 'pageBreak', 'keepRow', 'mergeCells', 'splitCell',
+  'newComment', 'deleteComment', 'nextComment', 'prevComment',
+  'trackChanges', 'acceptAll', 'acceptChange', 'rejectAll', 'rejectChange', 'nextChange', 'prevChange',
+])
+const MD_OFF_MENUS = new Set(['breaks-menu', 'color-menu', 'columns-menu', 'highlight-menu', 'margins-menu', 'orientation-menu', 'shading-menu', 'size-menu', 'spacing-menu'])
+/** The formatting Markdown can write. */
+const MD_MARKS = new Set(['bold', 'italic', 'strike', 'code', 'link', 'underline', 'subscript', 'superscript', 'rawHtml'])
+
+function setMarkdownMode(on: boolean) {
+  document.body.classList.toggle('md-mode', on)
+  for (const el of $$<HTMLButtonElement>('[data-cmd], [data-menu], [data-wrap], [data-img-align]')) {
+    const off = MD_OFF.has(el.dataset.cmd ?? '') || MD_OFF_MENUS.has(el.dataset.menu ?? '') || el.dataset.wrap !== undefined || el.dataset.imgAlign !== undefined
+    if (on && off) {
+      el.disabled = true
+      el.dataset.mdOff = ''
+    } else if (el.dataset.mdOff !== undefined) {
+      el.disabled = false
+      delete el.dataset.mdOff
+    }
+  }
+  fontSelect.disabled = on
+  sizeInput.disabled = on
+  $('#st-format').hidden = !on
+  if (on && review.tracking) review.tracking = false
+  scheduleUI()
+}
+
+/** Pasted into a Markdown file: only what Markdown can keep. */
+function markdownSlice(slice: Slice): Slice {
+  const plain = (frag: Fragment): Fragment => {
+    const out: PMNode[] = []
+    frag.forEach((n) => {
+      const marks = n.marks.filter((m) => MD_MARKS.has(m.type.name))
+      if (n.isText) return out.push(n.mark(marks))
+      const attrs = { ...n.attrs }
+      for (const k of ['textAlign', 'lineHeight', 'spaceBefore', 'spaceAfter', 'backgroundColor', 'wrap', 'align', 'posX', 'posY', 'relX', 'relY', 'alignX', 'alignY']) if (k in attrs) attrs[k] = null
+      if ('indent' in attrs) attrs.indent = 0
+      out.push(n.type.create(attrs, plain(n.content), marks))
+    })
+    return Fragment.from(out)
+  }
+  return new Slice(plain(slice.content), slice.openStart, slice.openEnd)
+}
 
 /** Print Layout (pages) or Pageless (one continuous sheet). */
 function setView(pageless: boolean) {
@@ -1525,6 +1615,8 @@ function updateUI() {
     $<HTMLButtonElement>('[data-cmd="splitCell"]').disabled = !ed().can().splitCell()
   }
 
+  // Buttons the steps above turn on stay off for a Markdown file.
+  if (app.format === 'md') $$<HTMLButtonElement>('[data-md-off]').forEach((b) => (b.disabled = true))
   updateStatus()
 }
 
@@ -1617,6 +1709,7 @@ window.addEventListener(
 function run(e: KeyboardEvent, action: string | (() => unknown)) {
   e.preventDefault()
   e.stopPropagation()
+  if (app.format === 'md' && typeof action === 'string' && MD_OFF.has(action)) return
   void (typeof action === 'string' ? commands[action]() : action())
 }
 
@@ -1645,8 +1738,8 @@ scheduleUI()
 
 void api.onCloseRequested(() => app.dirty, confirmDiscard)
 void api.onFileDrop(async (paths) => {
-  const docx = paths.find((p) => /\.docx$/i.test(p))
-  if (docx) return openDocument(docx)
+  const doc = paths.find((p) => /\.(docx|md|markdown)$/i.test(p))
+  if (doc) return openDocument(doc)
   for (const p of paths.filter((p) => /\.(png|jpe?g|gif|bmp|webp|svg)$/i.test(p))) {
     try {
       await insertImage(await api.readImagePath(p))
@@ -1660,4 +1753,4 @@ void api.launchFile().then((p) => {
 })
 
 // Exposed for automated UI tests.
-;(window as any).chaapa = { editor, app, loadDocument, applyPage, chrome, review, ed: () => ed(), renderMetafiles, save: () => saveDocument(false), setView }
+;(window as any).chaapa = { editor, app, loadDocument, applyPage, chrome, review, ed: () => ed(), renderMetafiles, save: () => saveDocument(false), saveAs: () => saveDocument(true), setView, setMarkdownMode }

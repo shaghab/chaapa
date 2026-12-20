@@ -303,3 +303,13 @@ fn deleting_any_block_keeps_the_others() {
     delete_each_block(&sample());
     delete_each_block(&std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../README.md")).unwrap());
 }
+
+#[test]
+fn notes_and_link_definitions_keep_their_order_after_an_edit() {
+    let src = "Text[^a] and [a link][l].\n\nMore[^b].\n\n[^a]: A note.\n\n[l]: https://example.com\n\n[^b]: Another.\n";
+    let mut r = open(src);
+    let t = &mut r["doc"]["content"][1]["content"][0]["text"];
+    *t = json!("Edited");
+    let out = save(&r);
+    assert_eq!(out, src.replacen("More[^b]", "Edited[^b]", 1), "{out}");
+}

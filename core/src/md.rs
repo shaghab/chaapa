@@ -958,6 +958,10 @@ pub struct Written {
     pub assets: Vec<(String, Vec<u8>)>,
 }
 
+/// A piece of the file written: the original block it keeps (if any), its text, and the block it
+/// was written from (if written afresh).
+type Piece<'a> = (Option<usize>, String, Option<&'a Value>);
+
 /// Writes the document as Markdown. `md` is what `read_md` gave when the file was opened (or null).
 pub fn write_md(doc: &Value, md: &Value) -> Written {
     let src = md["source"].as_str().unwrap_or("");
@@ -987,7 +991,7 @@ pub fn write_md(doc: &Value, md: &Value) -> Written {
 
     // The document's blocks, each matched to an original block that says the same, in order.
     let mine: Vec<&Value> = flat(arr(&doc)).into_iter().collect();
-    let mut pieces: Vec<(Option<usize>, String, Option<&Value>)> = Vec::new();
+    let mut pieces: Vec<Piece> = Vec::new();
     let mut next = 0;
     let mut used = vec![false; originals.len()];
     // An original block may have made several editor blocks (a list item rule never does, but a
@@ -1020,14 +1024,15 @@ pub fn write_md(doc: &Value, md: &Value) -> Written {
         }
         i += 1;
     }
-    // Link definitions not yet written keep their text, at the end.
+    // What comes after the blocks: link definitions not yet written and the notes, in the order
+    // the file had them (keeping their text when unchanged); new notes go last.
+    let mut tail: Vec<(usize, Piece)> = Vec::new();
     for (j, o) in originals.iter().enumerate() {
         if o["kind"] == "link" && !used[j] {
             used[j] = true;
-            pieces.push((Some(j), slice(o).to_string(), None));
+            tail.push((j, (Some(j), slice(o).to_string(), None)));
         }
     }
-    // Notes: an unchanged one keeps its text; changed and new ones are written afresh.
     let mut notes = Vec::new();
     collect_notes(&doc, &mut notes);
     let mut done = HashSet::new();
@@ -1037,12 +1042,15 @@ pub fn write_md(doc: &Value, md: &Value) -> Written {
             continue;
         }
         let body = w.note_body(arr(&n["attrs"]));
-        let orig = originals.iter().enumerate().find(|(_, o)| o["kind"] == "note" && o["label"].as_str() == Some(label.as_str()) && o["fp"].as_str() == Some(&hash(&body)));
-        match orig {
-            Some((j, o)) => pieces.push((Some(j), slice(o).to_string(), None)),
-            None => pieces.push((None, format!("[^{label}]: {body}"), None)),
+        let was = originals.iter().position(|o| o["kind"] == "note" && o["label"].as_str() == Some(label.as_str()));
+        let at = was.unwrap_or(usize::MAX);
+        match was {
+            Some(j) if originals[j]["fp"].as_str() == Some(&hash(&body)) => tail.push((at, (Some(j), slice(originals[j]).to_string(), None))),
+            _ => tail.push((at, (None, format!("[^{label}]: {body}"), None))),
         }
     }
+    tail.sort_by_key(|t| t.0);
+    pieces.extend(tail.into_iter().map(|t| t.1));
 
     let first_start = originals.first().and_then(|b| b["start"].as_u64()).unwrap_or(src.len() as u64) as usize;
     let mut out = src.get(..first_start).unwrap_or("").to_string();

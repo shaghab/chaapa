@@ -16,6 +16,15 @@ struct Opened {
     name: String,
     doc: Value,
     page: Value,
+    view: Value,
+    /// "docx" or "md".
+    format: &'static str,
+    /// For Markdown: the file as read, so saving can keep what wasn't changed.
+    md: Value,
+}
+
+fn is_markdown(p: &Path) -> bool {
+    matches!(p.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref(), Some("md" | "markdown"))
 }
 
 fn display_name(p: &Path) -> String {
@@ -24,8 +33,21 @@ fn display_name(p: &Path) -> String {
 
 fn load(path: PathBuf) -> Result<Opened, String> {
     let bytes = std::fs::read(&path).map_err(|e| format!("Could not open {}: {e}", path.display()))?;
-    let r = chaapa_core::docx_to_json(&bytes)?;
-    Ok(Opened { name: display_name(&path), path: path.to_string_lossy().into_owned(), doc: r["doc"].clone(), page: r["page"].clone() })
+    let (r, format) = if is_markdown(&path) {
+        let text = String::from_utf8(bytes).map_err(|_| format!("{} is not a UTF-8 text file.", path.display()))?;
+        (chaapa_core::md_to_json(&text, path.parent()), "md")
+    } else {
+        (chaapa_core::docx_to_json(&bytes)?, "docx")
+    };
+    Ok(Opened {
+        name: display_name(&path),
+        path: path.to_string_lossy().into_owned(),
+        doc: r["doc"].clone(),
+        page: r["page"].clone(),
+        view: r["view"].clone(),
+        format,
+        md: r["md"].clone(),
+    })
 }
 
 /// Show the Open dialog and load the chosen document. `None` when cancelled.
@@ -36,7 +58,9 @@ async fn open_dialog(window: WebviewWindow) -> Result<Option<Opened>, String> {
         .file()
         .set_parent(&window)
         .set_title("Open")
+        .add_filter("Documents", &["docx", "md", "markdown"])
         .add_filter("Word Document", &["docx"])
+        .add_filter("Markdown", &["md", "markdown"])
         .add_filter("All Files", &["*"])
         .blocking_pick_file();
     match picked {
@@ -73,42 +97,87 @@ fn launch_file(state: tauri::State<LaunchFile>) -> Option<String> {
     state.0.as_ref().map(|p| p.to_string_lossy().into_owned())
 }
 
-/// Write the document. With no `path` (new document or "Save As"), asks
-/// where to save first. Returns the saved path and name, or `None` if cancelled.
+/// Ask where to save: the format offered first is the document's own.
 #[tauri::command]
-async fn save(window: WebviewWindow, path: Option<String>, suggested_name: String, payload: Value) -> Result<Option<(String, String)>, String> {
-    let target = match path {
-        Some(p) => PathBuf::from(p),
-        None => {
-            let name = if suggested_name.to_lowercase().ends_with(".docx") { suggested_name } else { format!("{suggested_name}.docx") };
-            let Some(p) = window
-                .dialog()
-                .file()
-                .set_parent(&window)
-                .set_title("Save As")
-                .set_file_name(name)
-                .add_filter("Word Document", &["docx"])
-                .blocking_save_file()
-            else {
-                return Ok(None);
-            };
-            let mut p = p.into_path().map_err(|e| e.to_string())?;
-            if p.extension().is_none() {
-                p.set_extension("docx");
-            }
-            p
-        }
+async fn save_as_dialog(window: WebviewWindow, suggested_name: String, format: String) -> Option<String> {
+    let ext = if format == "md" { "md" } else { "docx" };
+    let stem = suggested_name.strip_suffix(".docx").or_else(|| suggested_name.strip_suffix(".md")).unwrap_or(&suggested_name);
+    let dialog = window.dialog().file().set_parent(&window).set_title("Save As").set_file_name(format!("{stem}.{ext}"));
+    let dialog = if ext == "md" {
+        dialog.add_filter("Markdown", &["md"]).add_filter("Word Document", &["docx"])
+    } else {
+        dialog.add_filter("Word Document", &["docx"]).add_filter("Markdown", &["md"])
     };
-    let bytes = chaapa_core::json_to_docx(&payload)?;
-    // Write to a temp file first so a failed save never corrupts the original.
-    let tmp = target.with_extension("docx.chaapa-tmp");
-    std::fs::write(&tmp, &bytes).map_err(|e| format!("Could not save {}: {e}", target.display()))?;
-    std::fs::rename(&tmp, &target).or_else(|_| {
-        let r = std::fs::copy(&tmp, &target).map(|_| ());
-        let _ = std::fs::remove_file(&tmp);
-        r
-    }).map_err(|e| format!("Could not save {}: {e}", target.display()))?;
-    Ok(Some((target.to_string_lossy().into_owned(), display_name(&target))))
+    let mut p = dialog.blocking_save_file()?.into_path().ok()?;
+    if p.extension().is_none() {
+        p.set_extension(ext);
+    }
+    Some(p.to_string_lossy().into_owned())
+}
+
+/// Writes bytes through a temporary file, so a failed save never damages the original.
+fn write_safely(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    let mut tmp = target.as_os_str().to_owned();
+    tmp.push(".chaapa-tmp");
+    let tmp = PathBuf::from(tmp);
+    std::fs::write(&tmp, bytes).map_err(|e| format!("Could not save {}: {e}", target.display()))?;
+    std::fs::rename(&tmp, target)
+        .or_else(|_| {
+            let r = std::fs::copy(&tmp, target).map(|_| ());
+            let _ = std::fs::remove_file(&tmp);
+            r
+        })
+        .map_err(|e| format!("Could not save {}: {e}", target.display()))
+}
+
+/// Write the document to `path`: Markdown for a .md file, else Word.
+/// Returns the saved path, name and format ("docx" or "md"), and for Markdown the
+/// file as saved, read again (`{doc, md}`): the next save keeps its text.
+#[tauri::command]
+async fn save(path: String, payload: Value) -> Result<(String, String, String, Value), String> {
+    let target = PathBuf::from(path);
+    let md = is_markdown(&target);
+    if md {
+        let w = chaapa_core::json_to_md(&payload);
+        // New pictures go into an assets folder next to the file; their names come from their content.
+        let dir = target.parent().unwrap_or(Path::new("."));
+        for (name, bytes) in &w.assets {
+            let p = dir.join(name);
+            if p.exists() {
+                continue;
+            }
+            if let Some(d) = p.parent() {
+                std::fs::create_dir_all(d).map_err(|e| format!("Could not save {}: {e}", p.display()))?;
+            }
+            std::fs::write(&p, bytes).map_err(|e| format!("Could not save {}: {e}", p.display()))?;
+        }
+        write_safely(&target, w.text.as_bytes())?;
+        let r = chaapa_core::md_to_json(&w.text, Some(dir));
+        let reread = serde_json::json!({"doc": r["doc"], "md": r["md"]});
+        return Ok((target.to_string_lossy().into_owned(), display_name(&target), "md".into(), reread));
+    }
+    write_safely(&target, &chaapa_core::json_to_docx(&payload)?)?;
+    Ok((target.to_string_lossy().into_owned(), display_name(&target), "docx".into(), Value::Null))
+}
+
+/// A question with a button that goes ahead (`yes`) and Cancel.
+#[tauri::command]
+async fn ask_continue(window: WebviewWindow, message: String, yes: String) -> bool {
+    let r = window
+        .dialog()
+        .message(message)
+        .title("Chaapa")
+        .parent(&window)
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::OkCancelCustom(yes.clone(), "Cancel".into()))
+        .blocking_show_with_result();
+    matches!(r, MessageDialogResult::Ok) || matches!(r, MessageDialogResult::Custom(s) if s == yes)
+}
+
+/// What Markdown can't keep of a document, for a warning before saving as Markdown.
+#[tauri::command]
+fn md_losses(doc: Value) -> Vec<&'static str> {
+    chaapa_core::md_losses(&doc)
 }
 
 #[tauri::command]
@@ -159,7 +228,7 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .manage(LaunchFile(launch))
-        .invoke_handler(tauri::generate_handler![open_dialog, open_path, launch_file, read_image, open_url, save, ask_save_changes, show_error, user_name])
+        .invoke_handler(tauri::generate_handler![open_dialog, open_path, launch_file, read_image, open_url, save_as_dialog, save, md_losses, ask_continue, ask_save_changes, show_error, user_name])
         .setup(|app| {
             if let Some(w) = app.get_webview_window("main") {
                 let _ = w.set_focus();
