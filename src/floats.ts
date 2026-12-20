@@ -102,10 +102,16 @@ export function setupFloats(ctx: FloatContext) {
   function rulesFor(root: HTMLElement) {
     let out = ''
     for (const o of objects(root)) {
-      const key = o.outer.dataset.fl
+      let key = o.outer.dataset.fl
       if (!key) continue
       const t = target(o)
       if (!t) continue
+      // A copy in a repeated header row is placed on its own page, under a key of its
+      // own: sharing the original's would move the original to the copy's place.
+      if (o.outer.closest('.repeat-head')) {
+        const src = (o.outer.dataset.flSrc ??= key)
+        key = o.outer.dataset.fl = `${src}@${t.page}`
+      }
       const sel = `.ProseMirror [data-fl="${key}"]`
       if (o.a.wrap === 'behind' || o.a.wrap === 'front') {
         // Measured from the block that holds it: its paragraph, or the text box's own anchor.
@@ -177,7 +183,7 @@ export function setupFloats(ctx: FloatContext) {
       // A picture anywhere; a text box by its frame, so its text can still be clicked into.
       const pic = t.closest<HTMLElement>('.fl-abs:not(.text-box-anchor)')
       const outer = pic ?? (t.matches('.text-box') && t.parentElement?.classList.contains('fl-abs') ? t.parentElement : null)
-      if (!outer?.dataset.fl) return
+      if (!outer?.dataset.fl || outer.closest('.repeat-head')) return
       const pos = Number(outer.dataset.fl.split('-').pop())
       const node = editor.state.doc.nodeAt(pos)
       if (!node || !node.attrs.wrap) return
