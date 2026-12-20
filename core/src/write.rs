@@ -439,7 +439,14 @@ impl Writer {
                 self.body.push_str("</w:p>");
             }
             "textBox" => {
-                self.body.push_str("<w:p>");
+                // A floating box goes back into the paragraph before it: reading took it out
+                // of that paragraph, and its offset is measured from the paragraph it is in.
+                let floating = matches!(b["attrs"]["wrap"].as_str(), Some("square" | "topBottom" | "behind" | "front"));
+                if floating && self.body.ends_with("</w:p>") && !self.body.ends_with("</w:sectPr></w:pPr></w:p>") {
+                    self.body.truncate(self.body.len() - "</w:p>".len());
+                } else {
+                    self.body.push_str("<w:p>");
+                }
                 self.text_box(b);
                 self.body.push_str("</w:p>");
             }

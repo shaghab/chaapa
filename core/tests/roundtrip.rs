@@ -574,3 +574,33 @@ fn a_vml_text_box_keeps_its_place() {
     assert_eq!((a["wrap"].as_str(), a["relX"].as_str(), a["relY"].as_str()), (Some("behind"), Some("page"), Some("margin")));
     assert_eq!((a["posX"].as_f64(), a["posY"].as_f64(), a["width"].as_i64()), (Some(48.0), Some(96.0), Some(200)));
 }
+
+#[test]
+fn a_floating_text_box_stays_in_its_paragraph() {
+    let page = json!({"width": 8.5, "height": 11.0, "marginTop": 1.0, "marginRight": 1.0, "marginBottom": 1.0, "marginLeft": 1.0});
+    let p = |t: &str| json!({"type": "paragraph", "content": [{"type": "text", "text": t}]});
+    let fl = |t: &str| json!({"type": "textBox", "attrs": {"width": 150, "wrap": "square", "align": "left", "relX": "column", "posX": 0.0, "relY": "paragraph", "posY": 0.0}, "content": [p(t)]});
+    let doc = json!({"type": "doc", "content": [
+        p("Anchor"), fl("First"), fl("Second"),
+        {"type": "textBox", "attrs": {"width": 120}, "content": [p("In line")]},
+        p("End"),
+    ]});
+    let bytes = chaapa_core::json_to_docx(&json!({"doc": doc, "page": page})).unwrap();
+    let xml = part(&bytes, "word/document.xml");
+    // Both floating boxes are drawn in the paragraph they are measured from.
+    // (No paragraph starts between "Anchor" and each box, the box's own text aside.)
+    let after = &xml[xml.find(">Anchor<").unwrap()..];
+    let first = after.find("<wp:anchor ").unwrap();
+    assert!(!after[..first].contains("<w:p>") && !after[..first].contains("<w:p "), "{xml}");
+    let rest = &after[after.find("</mc:AlternateContent>").unwrap()..];
+    let second = rest.find("<wp:anchor ").unwrap();
+    assert!(!rest[..second].contains("<w:p>") && !rest[..second].contains("<w:p "), "{xml}");
+    // The box in line keeps a paragraph of its own.
+    let third = &rest[rest.find("</mc:AlternateContent>").unwrap()..];
+    assert!(third[..third.find("<wp:inline ").unwrap()].contains("<w:p>"));
+    let back = chaapa_core::docx_to_json(&bytes).unwrap();
+    assert_eq!(block_types(&back["doc"]), ["paragraph", "textBox", "textBox", "textBox", "paragraph"]);
+    let mut t = Vec::new();
+    texts(&back["doc"]["content"][0], &mut t);
+    assert_eq!(t, ["Anchor"]);
+}

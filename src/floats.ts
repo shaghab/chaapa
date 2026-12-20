@@ -125,7 +125,10 @@ export function setupFloats(ctx: FloatContext) {
     const left = t.pr.x + parseFloat(cs.paddingLeft || '0')
     const right = t.pr.x + t.pr.w - parseFloat(cs.paddingRight || '0')
     const room = Math.max(0, right - left - t.size.w)
-    const top = Math.max(0, t.y - t.pr.y)
+    // From where it would sit without the margin this sets: the line a picture
+    // floats from, or the place a text box has in the text after its paragraph.
+    const natural = rect(o.outer).y - parseFloat(getComputedStyle(o.outer).marginTop || '0')
+    const top = Math.max(0, t.y - natural)
     const side = o.outer.classList.contains('align-right') ? 'right' : o.outer.classList.contains('align-center') || o.a.wrap === 'topBottom' ? 'center' : 'left'
     if (side === 'right') return `margin-right:${Math.min(room, Math.max(0, right - (t.x + t.size.w))).toFixed(2)}px;margin-top:${top.toFixed(2)}px`
     const ml = Math.min(room, Math.max(0, t.x - left)).toFixed(2)
