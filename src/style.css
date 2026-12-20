@@ -286,9 +286,10 @@ button { font: inherit; color: inherit; }
 .ProseMirror .wrap { margin: 2pt 0 4pt; }
 .ProseMirror .wrap.align-left { float: left; margin-right: 9pt; }
 .ProseMirror .wrap.align-right { float: right; margin-left: 9pt; }
-.ProseMirror .wrap.align-center, .ProseMirror .wrap-topBottom { float: none; display: block; width: fit-content; margin: 4pt auto; }
-.ProseMirror .wrap-topBottom.align-left { margin-left: 0; }
-.ProseMirror .wrap-topBottom.align-right { margin-right: 0; }
+/* Top and Bottom never floats, whatever its side: text goes above and below it only. */
+.ProseMirror .wrap.align-center, .ProseMirror .wrap.wrap-topBottom { float: none; display: block; width: fit-content; margin: 4pt auto; }
+.ProseMirror .wrap.wrap-topBottom.align-left { margin-left: 0; }
+.ProseMirror .wrap.wrap-topBottom.align-right { margin-right: 0; }
 .ProseMirror .wrap-behind { opacity: .85; }
 /* A wrapped object keeps its size where it is placed, past its paragraph too. */
 .ProseMirror .wrap, .ProseMirror .wrap img, .ProseMirror .wrap > .text-box { max-width: none; }

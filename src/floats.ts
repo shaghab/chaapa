@@ -76,7 +76,13 @@ export function setupFloats(ctx: FloatContext) {
       // Past page spacers and other floating boxes (they share the paragraph), but not an
       // in-line box: that one has a paragraph of its own, so this box goes by its own place.
       const floating = (e: HTMLElement) => e.classList.contains('text-box-anchor') && !!e.querySelector(':scope > .text-box[data-wrap]')
-      while (prev && (prev.classList.contains('page-spacer') || floating(prev))) prev = prev.previousElementSibling as HTMLElement | null
+      // The first of a run of floating boxes: with no paragraph before them they all go by
+      // its place, as they are saved in one paragraph.
+      let first: HTMLElement = o.outer
+      while (prev && (prev.classList.contains('page-spacer') || floating(prev))) {
+        if (floating(prev)) first = prev
+        prev = prev.previousElementSibling as HTMLElement | null
+      }
       // Only a paragraph (a list's or quote's last one included) can hold it: after a table,
       // a section break or the like, the box goes by its own place, as it is saved.
       const last = (b: HTMLElement | null): HTMLElement | null =>
@@ -84,7 +90,7 @@ export function setupFloats(ctx: FloatContext) {
         : /^(P|H[1-6])$/.test(b.tagName) ? b
         : /^(UL|OL|BLOCKQUOTE)$/.test(b.tagName) ? (Array.from(b.querySelectorAll<HTMLElement>('p, h1, h2, h3, h4, h5, h6')).pop() ?? null)
         : null
-      para = last(prev) ?? o.outer
+      para = last(prev) ?? first
     }
     if (!para) return null
     const pr = rect(para)
