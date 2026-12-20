@@ -208,6 +208,9 @@ pub(crate) struct Sect {
     start: &'static str,
     title_page: bool,
     refs: Vec<(bool, String, String)>,
+    /// w:pgNumType: numbering restarts at this number, in this format.
+    pg_start: Option<i64>,
+    pg_fmt: Option<String>,
 }
 
 fn read_sect(sect: &Node, defaults: &PageSetup) -> Sect {
@@ -230,7 +233,14 @@ fn read_sect(sect: &Node, defaults: &PageSetup) -> Sect {
         .filter(|n| n.is_element() && matches!(name(n), "headerReference" | "footerReference"))
         .filter_map(|r| Some((name(&r) == "headerReference", attr(&r, "type").unwrap_or("default").to_string(), attr(&r, "id")?.to_string())))
         .collect();
-    Sect { page, cols: cols.clamp(1, 6), space, start, title_page: flag(sect, "titlePg") == Some(true), refs }
+    let pg = child(sect, "pgNumType");
+    let pg_start = pg.as_ref().and_then(|p| num(attr(p, "start"))).map(|n| n.round() as i64).filter(|n| (0..=99999).contains(n));
+    let pg_fmt = pg
+        .as_ref()
+        .and_then(|p| attr(p, "fmt"))
+        .filter(|f| matches!(*f, "lowerRoman" | "upperRoman" | "lowerLetter" | "upperLetter"))
+        .map(str::to_string);
+    Sect { page, cols: cols.clamp(1, 6), space, start, title_page: flag(sect, "titlePg") == Some(true), refs, pg_start, pg_fmt }
 }
 
 fn page_attrs(p: &PageSetup) -> Value {
@@ -250,8 +260,60 @@ fn same_page(a: &PageSetup, b: &PageSetup) -> bool {
 /// `sectionBreak` (holding the page setup of the section it ends and how the
 /// next one starts) between sections, and a `columns` block around the content
 /// of each section with more than one column.
-fn build_sections(content: Vec<Value>, mut sects: Vec<Sect>, last: Sect) -> Vec<Value> {
+/// The editor's attributes for a section's own headers, footers and numbering
+/// (`hf` holds the header and footer parts each of its references reads as).
+fn section_props(s: &Sect, hf: &HashMap<String, Value>) -> Map<String, Value> {
+    let mut headers = Map::new();
+    let mut footers = Map::new();
+    for (header, kind, id) in &s.refs {
+        let Some(part) = hf.get(id) else { continue };
+        if !matches!(kind.as_str(), "default" | "first" | "even") {
+            continue;
+        }
+        (if *header { &mut headers } else { &mut footers }).insert(kind.clone(), part.clone());
+    }
+    let mut out = Map::new();
+    if !headers.is_empty() {
+        out.insert("headers".into(), Value::Object(headers));
+    }
+    if !footers.is_empty() {
+        out.insert("footers".into(), Value::Object(footers));
+    }
+    if s.title_page {
+        out.insert("titlePage".into(), json!(true));
+    }
+    if let Some(n) = s.pg_start {
+        out.insert("pageStart".into(), json!(n));
+    }
+    if let Some(f) = &s.pg_fmt {
+        out.insert("pageFormat".into(), json!(f));
+    }
+    out
+}
+
+/// Word sections the editor keeps as one (a columns block and its neighbours)
+/// show the headers of the first of them; later ones only add kinds it lacks.
+fn merge_props(into: &mut Option<Map<String, Value>>, next: Map<String, Value>) {
+    let Some(cur) = into else {
+        *into = Some(next);
+        return;
+    };
+    for key in ["headers", "footers"] {
+        let Some(add) = next.get(key).and_then(|v| v.as_object()) else { continue };
+        let map = cur.entry(key).or_insert_with(|| json!({}));
+        if let Some(m) = map.as_object_mut() {
+            for (k, v) in add {
+                m.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+        }
+    }
+}
+
+/// Body blocks with Word's sections made into section breaks and columns blocks;
+/// also the last section's headers, footers and numbering, for the document.
+fn build_sections(content: Vec<Value>, mut sects: Vec<Sect>, last: Sect, hf: &HashMap<String, Value>) -> (Vec<Value>, Map<String, Value>) {
     sects.push(last);
+    let mut pending: Option<Map<String, Value>> = None;
     let mut groups: Vec<Vec<Value>> = vec![Vec::new()];
     for b in content {
         if b["type"] == "__section" {
@@ -265,10 +327,14 @@ fn build_sections(content: Vec<Value>, mut sects: Vec<Sect>, last: Sect) -> Vec<
         let s = &sects[i.min(sects.len() - 1)];
         if i > 0 {
             let prev = &sects[i - 1];
+            merge_props(&mut pending, section_props(prev, hf));
             let implied = s.start == "continuous" && same_page(&prev.page, &s.page) && (prev.cols > 1 || s.cols > 1);
             if !implied {
                 let mut a = page_attrs(&prev.page);
                 a["start"] = json!(s.start);
+                for (k, v) in pending.take().unwrap_or_default() {
+                    a[k] = v;
+                }
                 out.push(json!({"type": "sectionBreak", "attrs": a}));
             }
         }
@@ -278,7 +344,8 @@ fn build_sections(content: Vec<Value>, mut sects: Vec<Sect>, last: Sect) -> Vec<
             out.extend(blocks);
         }
     }
-    out
+    merge_props(&mut pending, section_props(sects.last().unwrap(), hf));
+    (out, pending.unwrap_or_default())
 }
 
 pub struct Imported {
@@ -388,41 +455,26 @@ pub fn read_docx(bytes: &[u8]) -> Result<Imported, String> {
     let content = ctx.body_blocks(&body);
     let last = sect.as_ref().map(|s| read_sect(s, &page)).unwrap_or_else(|| read_sect(&body, &page));
     let sects = ctx.sections.take();
-    // A section without header references inherits the previous section's;
-    // the editor has one set, so take what the last section ends up with.
-    let mut refs: Vec<(bool, String, String)> = Vec::new();
+    // Each header and footer part, read once, at the width of the first section that uses it.
+    // (A section without a reference of a kind shows the previous section's: linked.)
+    let mut hf: HashMap<String, Value> = HashMap::new();
     for s in sects.iter().chain(std::iter::once(&last)) {
-        for r in &s.refs {
-            refs.retain(|o| (o.0, &o.1) != (r.0, &r.1));
-            refs.push(r.clone());
+        for (_, _, id) in &s.refs {
+            if hf.contains_key(id) {
+                continue;
+            }
+            let Some(rel) = doc_rels.get(id) else { continue };
+            ctx.text_width.set(width_of(&s.page));
+            if let Some(blocks) = ctx.read_part_blocks(&rel.target) {
+                hf.insert(id.clone(), json!({"type": "doc", "content": blocks}));
+            }
         }
     }
-    let title_page = sects.first().unwrap_or(&last).title_page;
-    let mut content = build_sections(content, sects, last);
+    let (mut content, mut attrs) = build_sections(content, sects, last, &hf);
     if content.is_empty() {
         content.push(json!({"type": "paragraph"}));
     }
 
-    let mut headers = Map::new();
-    let mut footers = Map::new();
-    for (header, kind, id) in refs {
-        let which = if header { &mut headers } else { &mut footers };
-        let Some(rel) = doc_rels.get(&id) else { continue };
-        if let Some(blocks) = ctx.read_part_blocks(&rel.target) {
-            which.insert(kind, json!({"type": "doc", "content": blocks}));
-        }
-    }
-
-    let mut attrs = Map::new();
-    if !headers.is_empty() {
-        attrs.insert("headers".into(), Value::Object(headers));
-    }
-    if !footers.is_empty() {
-        attrs.insert("footers".into(), Value::Object(footers));
-    }
-    if title_page {
-        attrs.insert("titlePage".into(), json!(true));
-    }
     if even_odd {
         attrs.insert("evenOdd".into(), json!(true));
     }
@@ -1124,11 +1176,114 @@ impl Ctx {
             let (wrap, align) = self.float_layout(&anchor, size.map(|s| s.0 as f64 * 15.0).unwrap_or(0.0));
             attrs.insert("wrap".into(), json!(wrap));
             attrs.insert("align".into(), json!(align));
+            attrs.extend(Self::anchor_position(&anchor));
+        } else if let Some(vml) = Self::vml_float(n) {
+            attrs.extend(vml);
         }
         Some(json!({"type": "image", "attrs": attrs}))
     }
 
-    /// Wrapping style and horizontal side of a floating (anchored) drawing.
+    /// Where an anchored drawing sits: an offset (px) or alignment on each axis, and
+/// what it is measured from.
+fn anchor_position(anchor: &Node) -> Map<String, Value> {
+    let mut out = Map::new();
+    for (tag, rel_key, pos_key, align_key, rels, default_rel) in [
+        ("positionH", "relX", "posX", "alignX", &["page", "margin", "column", "character", "leftMargin", "rightMargin", "insideMargin", "outsideMargin"][..], "column"),
+        ("positionV", "relY", "posY", "alignY", &["page", "margin", "paragraph", "line", "topMargin", "bottomMargin", "insideMargin", "outsideMargin"][..], "paragraph"),
+    ] {
+        let Some(p) = child(anchor, tag) else { continue };
+        let rel = attr(&p, "relativeFrom").filter(|r| rels.contains(r)).unwrap_or(default_rel);
+        // The editor measures from the page, its margins, a margin's own area, the column
+        // or the paragraph; a character or line is taken as its column or paragraph.
+        let rel = match rel {
+            "character" => "column",
+            "line" => "paragraph",
+            r => r,
+        };
+        out.insert(rel_key.into(), json!(rel));
+        if let Some(off) = child(&p, "posOffset").and_then(|o| num(o.text())) {
+            out.insert(pos_key.into(), json!((off / 9525.0 * 100.0).round() / 100.0));
+        } else if let Some(al) = child(&p, "align").and_then(|a| a.text()) {
+            let al = match al {
+                "right" | "outside" | "bottom" => if tag == "positionH" { "right" } else { "bottom" },
+                "center" => "center",
+                _ => if tag == "positionH" { "left" } else { "top" },
+            };
+            out.insert(align_key.into(), json!(al));
+        }
+    }
+    out
+}
+
+/// A VML shape's floating position, from its style (`position:absolute; margin-left: ...`).
+fn vml_float(n: &Node) -> Option<Map<String, Value>> {
+    let shape = n
+        .descendants()
+        .find(|d| d.is_element() && matches!(name(d), "shape" | "rect" | "roundrect") && attr(d, "style").is_some() && d.ancestors().take_while(|a| a != n).all(|a| name(&a) != "txbxContent"))?;
+    let style = attr(&shape, "style")?;
+    let get = |k: &str| style.split(';').find_map(|kv| kv.split_once(':').filter(|(a, _)| a.trim().eq_ignore_ascii_case(k)).map(|(_, v)| v.trim().to_string()));
+    if !get("position").is_some_and(|p| p.eq_ignore_ascii_case("absolute")) {
+        return None;
+    }
+    let len = |v: Option<String>| -> Option<f64> {
+        let v = v?;
+        let (n, unit) = v.trim().split_at(v.trim().find(|c: char| c.is_ascii_alphabetic()).unwrap_or(v.trim().len()));
+        let n: f64 = n.trim().parse().ok()?;
+        Some(match unit {
+            "pt" => n * 4.0 / 3.0,
+            "in" => n * 96.0,
+            "cm" => n * 96.0 / 2.54,
+            "mm" => n * 96.0 / 25.4,
+            "px" | "" => n,
+            _ => return None,
+        })
+    };
+    let mut out = Map::new();
+    let wrap = n.descendants().find(|d| d.is_element() && name(d) == "wrap").and_then(|w| attr(&w, "type").map(str::to_string));
+    let z: f64 = get("z-index").and_then(|z| z.parse().ok()).unwrap_or(0.0);
+    let wrap = match wrap.as_deref() {
+        Some("topAndBottom") => "topBottom",
+        Some("square" | "tight" | "through") => "square",
+        _ if z < 0.0 => "behind",
+        _ => "front",
+    };
+    out.insert("wrap".into(), json!(wrap));
+    // The same references as DrawingML's: a margin's own area keeps its name.
+    let rel = |k: &str, default: &str| match get(k).as_deref() {
+        Some("page") => "page".to_string(),
+        Some("margin") => "margin".to_string(),
+        Some("left-margin-area") => "leftMargin".to_string(),
+        Some("right-margin-area") => "rightMargin".to_string(),
+        Some("top-margin-area") => "topMargin".to_string(),
+        Some("bottom-margin-area") => "bottomMargin".to_string(),
+        Some("inner-margin-area") => "insideMargin".to_string(),
+        Some("outer-margin-area") => "outsideMargin".to_string(),
+        _ => default.to_string(),
+    };
+    out.insert("relX".into(), json!(rel("mso-position-horizontal-relative", "column")));
+    out.insert("relY".into(), json!(rel("mso-position-vertical-relative", "paragraph")));
+    match get("mso-position-horizontal").as_deref() {
+        Some(al @ ("left" | "center" | "right")) => {
+            out.insert("alignX".into(), json!(al));
+        }
+        _ => {
+            out.insert("posX".into(), json!((len(get("margin-left")).unwrap_or(0.0) * 100.0).round() / 100.0));
+        }
+    }
+    match get("mso-position-vertical").as_deref() {
+        Some(al @ ("top" | "center" | "bottom")) => {
+            out.insert("alignY".into(), json!(al));
+        }
+        _ => {
+            out.insert("posY".into(), json!((len(get("margin-top")).unwrap_or(0.0) * 100.0).round() / 100.0));
+        }
+    }
+    let side = if out.get("alignX").and_then(|v| v.as_str()) == Some("right") { "right" } else if out.get("alignX").and_then(|v| v.as_str()) == Some("center") { "center" } else { "left" };
+    out.insert("align".into(), json!(side));
+    Some(out)
+}
+
+/// Wrapping style and horizontal side of a floating (anchored) drawing.
     fn float_layout(&self, anchor: &Node, width_twips: f64) -> (&'static str, &'static str) {
         let kid = |n: &str| child(anchor, n);
         let wrap = if kid("wrapTopAndBottom").is_some() {
@@ -1159,13 +1314,15 @@ impl Ctx {
         if blocks.is_empty() {
             blocks.push(json!({"type": "paragraph"}));
         }
+        // The box's own drawing, not one in its text (a picture in the box has its own).
+        let own = |d: &Node| d.is_element() && d.ancestors().take_while(|a| a != n).all(|a| name(&a) != "txbxContent");
         let width = n
             .descendants()
-            .find(|d| d.is_element() && name(d) == "extent")
+            .find(|d| own(d) && name(d) == "extent")
             .and_then(|e| num(attr(&e, "cx")))
             .map(|cx| (cx / 9525.0).round() as i64)
             .or_else(|| {
-                let style = n.descendants().find(|d| d.is_element() && attr(d, "style").is_some()).and_then(|d| attr(&d, "style"))?;
+                let style = n.descendants().find(|d| own(d) && attr(d, "style").is_some()).and_then(|d| attr(&d, "style"))?;
                 let w = style.split(';').find_map(|kv| kv.trim().strip_prefix("width:"))?;
                 let w = w.trim();
                 let pt: f64 = w.trim_end_matches("pt").trim_end_matches("px").parse().ok()?;
@@ -1174,6 +1331,19 @@ impl Ctx {
         let mut attrs = Map::new();
         if let Some(w) = width.filter(|w| *w > 0) {
             attrs.insert("width".into(), json!(w));
+        }
+        // Floating: where it sits on the page, and how text wraps around it.
+        // (DrawingML first; a VML-only box says it in its style.)
+        let drawing = n.descendants().find(|d| own(d) && name(d) == "anchor" && d.ancestors().all(|a| name(&a) != "Fallback"));
+        if let Some(anchor) = drawing {
+            let (wrap, align) = self.float_layout(&anchor, width.unwrap_or(0) as f64 * 15.0);
+            attrs.insert("wrap".into(), json!(wrap));
+            attrs.insert("align".into(), json!(align));
+            attrs.extend(Self::anchor_position(&anchor));
+        } else if n.descendants().all(|d| !(own(&d) && name(&d) == "inline")) {
+            if let Some(vml) = Self::vml_float(n) {
+                attrs.extend(vml);
+            }
         }
         Some(json!({"type": "textBox", "attrs": attrs, "content": blocks}))
     }

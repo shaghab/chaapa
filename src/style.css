@@ -286,10 +286,13 @@ button { font: inherit; color: inherit; }
 .ProseMirror .wrap { margin: 2pt 0 4pt; }
 .ProseMirror .wrap.align-left { float: left; margin-right: 9pt; }
 .ProseMirror .wrap.align-right { float: right; margin-left: 9pt; }
-.ProseMirror .wrap.align-center, .ProseMirror .wrap-topBottom { float: none; display: block; width: fit-content; margin: 4pt auto; }
-.ProseMirror .wrap-topBottom.align-left { margin-left: 0; }
-.ProseMirror .wrap-topBottom.align-right { margin-right: 0; }
+/* Top and Bottom never floats, whatever its side: text goes above and below it only. */
+.ProseMirror .wrap.align-center, .ProseMirror .wrap.wrap-topBottom { float: none; display: block; width: fit-content; margin: 4pt auto; }
+.ProseMirror .wrap.wrap-topBottom.align-left { margin-left: 0; }
+.ProseMirror .wrap.wrap-topBottom.align-right { margin-right: 0; }
 .ProseMirror .wrap-behind { opacity: .85; }
+/* A wrapped object keeps its size where it is placed, past its paragraph too. */
+.ProseMirror .wrap, .ProseMirror .wrap img, .ProseMirror .wrap > .text-box { max-width: none; }
 
 /* Headers, footers and footnote areas, drawn over each page */
 #page-layer { position: absolute; inset: 0; pointer-events: none; z-index: 2; }
@@ -415,3 +418,39 @@ button { font: inherit; color: inherit; }
   #page-layer .hf { opacity: 1; outline: 0; }
   #page-layer .hf::before { display: none; }
 }
+
+/* Table header rows repeated at the top of the pages a table goes on to. */
+.ProseMirror tr.page-spacer td { position: relative; }
+.ProseMirror .page-spacer table.repeat-head { position: absolute; bottom: 0; z-index: 2; margin: 0; background: #fff; pointer-events: none; }
+.ProseMirror .page-spacer.cell .cell-cover { height: calc(var(--mb) + var(--top) + var(--rep, 0px) + var(--gap)); }
+@media print {
+  .ProseMirror .page-spacer { height: calc(var(--top) + var(--rep, 0px)) !important; }
+  .ProseMirror .page-spacer.cell { height: auto !important; }
+  .ProseMirror .page-spacer.cell .cell-post { height: calc(var(--top) + var(--rep, 0px)); }
+}
+#page-layer .hf.editing[data-same]::after {
+  content: attr(data-same); position: absolute; right: -2px; top: calc(100% + 4px); font: 11px 'Segoe UI', sans-serif;
+  color: var(--brand); background: #e8eef7; border: 1px solid #9cbbe6; padding: 1px 6px; white-space: nowrap;
+}
+#page-layer .hf.footer.editing[data-same]::after { top: auto; bottom: calc(100% + 4px); }
+@media print { #page-layer .hf::after { display: none; } }
+#pagenum-dialog fieldset { border: 0; padding: 0; margin: 4px 0 0; display: grid; gap: 6px; }
+#pagenum-dialog .radio { display: flex; align-items: center; gap: 6px; }
+#pagenum-dialog .radio input[type='number'] { width: 70px; }
+.dialog select { height: 28px; border: 1px solid #c8c6c4; border-radius: 2px; padding: 0 4px; font: inherit; }
+
+/* Pictures and text boxes placed on the page (Behind Text, In Front of Text);
+   left and top come from the float-positions style sheet. */
+.ProseMirror .fl-anchor { position: relative; }
+.ProseMirror .wrap.fl-abs, .ProseMirror .text-box-anchor.fl-abs { float: none; margin: 0; }
+.ProseMirror .fl-abs:not(.text-box-anchor), .ProseMirror .text-box-anchor.fl-abs > .text-box { position: absolute; margin: 0; max-width: none; }
+.ProseMirror .text-box-anchor.fl-abs { position: relative; height: 0; width: auto; display: block; }
+.ProseMirror .fl-abs.wrap-behind:not(.text-box-anchor), .ProseMirror .text-box-anchor.wrap-behind > .text-box { z-index: -1; }
+.ProseMirror .fl-abs.wrap-front:not(.text-box-anchor), .ProseMirror .text-box-anchor.wrap-front > .text-box { z-index: 3; }
+.ProseMirror .text-box-anchor.wrap-front > .text-box, .ProseMirror .text-box-anchor.wrap-behind > .text-box { background: #fff; }
+.ProseMirror .fl-abs:not(.text-box-anchor), .ProseMirror .fl-abs:not(.text-box-anchor) img, .ProseMirror .text-box-anchor.fl-abs > .text-box { cursor: move; }
+.ProseMirror .text-box-anchor.fl-abs > .text-box > * { cursor: text; }
+.ProseMirror .fl-dragging { opacity: .7; }
+.ProseMirror .text-box-anchor.wrap > .text-box { margin-bottom: 0; }
+/* A note reference in a repeated header row shows its original's number, without counting. */
+.ProseMirror .repeat-head .note-ref::after { counter-increment: none; content: attr(data-n); }

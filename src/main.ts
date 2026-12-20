@@ -14,13 +14,14 @@ import { createIcons, icons } from './icons'
 import * as api from './api'
 import type { PageSetup } from './api'
 import {
-  ParagraphFormat, PageBreak, SectionBreak, Columns, ShadedTableCell, WordTableRow, Search, searchKey, createPagination, sectionsOf, sectionLook, pageName,
+  ParagraphFormat, PageBreak, SectionBreak, Columns, ShadedTableCell, WordTableRow, Search, searchKey, createPagination, sectionsOf, sectionLook, pageName, sectionHF, setSectionHF, HF_DEFAULTS,
   type SearchState, type PageProps, type SectionStart,
 } from './extensions'
 import {
   WordDocument, Field, Footnote, CommentMark, Insertion, Deletion, TrackChanges, TextBox, WordImage, Endnotes, LineMetrics,
   review, resolveChanges, collectChanges, lineFactor, clearLineFactors, refreshFields,
 } from './features'
+import { setupFloats } from './floats'
 import { setupChrome, initials, type SubKind } from './chrome'
 
 // ================================================================ state
@@ -107,6 +108,7 @@ const pagination = createPagination(
     paper.style.setProperty('--pages', String(info.pages))
     paper.style.setProperty('--sheets-h', `${info.geoms.reduce((a, g) => a + g.height, 0)}px`)
     chrome?.render(info)
+    placeFloats()
     window.dispatchEvent(new Event('chaapa:layouted'))
     scheduleUI()
   },
@@ -156,7 +158,19 @@ let subKind: SubKind | null = null
 const ed = () => subEditor ?? editor
 
 const me = { name: 'Author', initials: 'A' }
+// Floating pictures and text boxes: placed after each layout and change. Wrapped
+// ones moved by their offsets change where text goes, so the pages are laid out again.
+let floats: ReturnType<typeof setupFloats> | null = null
+let floatFrame = 0
+function placeFloats() {
+  if (floats?.place()) window.dispatchEvent(new Event('chaapa:relayout'))
+}
+/** Places them on the next frame: after a change in the document or an open header, footer or note. */
+function schedulePlace() {
+  if (!floatFrame) floatFrame = requestAnimationFrame(() => ((floatFrame = 0), placeFloats()))
+}
 const chrome = setupChrome({
+  placeStatic: (root, page) => floats?.placeStatic(root, page),
   editor,
   paper,
   page: () => app.page,
@@ -167,6 +181,11 @@ const chrome = setupChrome({
   onSubEditor: (sub, kind) => {
     subEditor?.off('transaction', scheduleUI)
     subEditor?.off('update', markDirty)
+    if (subEditor) floats?.untrack(subEditor)
+    subEditor?.off('transaction', schedulePlace)
+    if (sub) floats?.track(sub)
+    sub?.on('transaction', schedulePlace)
+    schedulePlace()
     subEditor = sub
     subKind = kind
     sub?.on('transaction', scheduleUI)
@@ -175,6 +194,10 @@ const chrome = setupChrome({
     scheduleUI()
   },
 })
+
+floats = setupFloats({ paper, zoom: zoomScale, info: () => chrome.info(), pageAt: (y) => chrome.pageAt(y) })
+floats.track(editor)
+editor.on('transaction', schedulePlace)
 
 function insertImageFiles(files?: FileList | null) {
   const images = Array.from(files ?? []).filter((f) => f.type.startsWith('image/'))
@@ -497,7 +520,12 @@ function insertSectionBreak(start: SectionStart) {
     }
   }
   const schema = state.schema
-  tr.insert(at, schema.nodes.sectionBreak.create({ ...sec.page, start }))
+  // The first part keeps the section's own headers, footers and numbering; the
+  // new section after it is linked to them and numbered on, as in Word.
+  const k = sectionsOf(tr.doc, app.page).findIndex((s) => s.from === sec.from)
+  const own = sectionHF(tr.doc, Math.max(0, k))
+  tr.insert(at, schema.nodes.sectionBreak.create({ ...sec.page, start, ...own }))
+  setSectionHF(tr, Math.max(0, k) + 1, HF_DEFAULTS)
   const after = at + 1
   // Keep a paragraph to type in after the break.
   const next = tr.doc.resolve(after).nodeAfter
@@ -770,6 +798,11 @@ const commands: Record<string, () => unknown> = {
   evenOdd: () => toggleLayoutFlag('evenOdd'),
   gotoHeader: () => switchHF('header'),
   gotoFooter: () => switchHF('footer'),
+  linkPrev: () => {
+    const o = chrome.openHF()
+    if (o) chrome.setLinked(!o.linked)
+  },
+  formatPageNumbers: () => openPageNumberDialog(),
 
   // Review
   newComment: () => chrome.newComment(),
@@ -803,13 +836,33 @@ function insertPageNumber(ofTotal: boolean) {
   } else sub.chain().focus().insertContent(content).run()
 }
 
-function toggleLayoutFlag(flag: 'titlePage' | 'evenOdd') {
+/** The section whose headers and numbering the ribbon changes: the open header's, or the cursor's. */
+function hfSection() {
+  const o = chrome.openHF()
+  if (o) return o.sec
+  const all = sectionsOf(editor.state.doc, app.page)
+  const s = selectedSections()[0]
+  return Math.max(0, s ? all.findIndex((x) => x.from === s.from) : 0)
+}
+
+/** Runs a change that can alter which header or footer a page shows: an open one is
+ *  saved and closed first, then the one its page now shows is opened in its place. */
+function reopeningHF(change: () => void) {
   const open = chrome.current()
   const slot = open && (open.kind === 'header' || open.kind === 'footer') ? open.kind : null
   const page = open ? Number(open.host.dataset.page ?? 0) : 0
   chrome.close()
-  editor.view.dispatch(editor.state.tr.setDocAttribute(flag, !editor.state.doc.attrs[flag]))
+  change()
   if (slot) requestAnimationFrame(() => chrome.editHeaderFooter(slot, page))
+}
+
+function toggleLayoutFlag(flag: 'titlePage' | 'evenOdd') {
+  // Different First Page belongs to a section; Different Odd & Even to the document.
+  const sec = hfSection()
+  reopeningHF(() => {
+    if (flag === 'titlePage') editor.view.dispatch(setSectionHF(editor.state.tr, sec, { titlePage: !sectionHF(editor.state.doc, sec).titlePage }))
+    else editor.view.dispatch(editor.state.tr.setDocAttribute(flag, !editor.state.doc.attrs[flag]))
+  })
 }
 
 function switchHF(slot: 'header' | 'footer') {
@@ -843,17 +896,24 @@ document.addEventListener('mousedown', (e) => {
 })
 $$('[data-cmd]').forEach((b) => b.addEventListener('click', () => void commands[b.dataset.cmd!]?.()))
 $$('[data-style]').forEach((b) => b.addEventListener('click', () => setStyle(b.dataset.style!)))
+/** The floating object the Picture tab acts on: a selected picture, or the text box the cursor is in. */
+const floatType = () => (ed().isActive('image') ? 'image' : 'textBox')
+const NO_POSITION = { posX: null, posY: null, relX: null, relY: null, alignX: null, alignY: null }
 $$('[data-wrap]').forEach((b) =>
   b.addEventListener('click', () => {
+    const type = floatType()
     const wrap = b.dataset.wrap === 'inline' ? null : b.dataset.wrap
-    const align = wrap ? ed().getAttributes('image').align ?? (wrap === 'topBottom' ? 'center' : 'right') : null
-    ed().chain().focus().updateAttributes('image', { wrap, align }).run()
+    const align = wrap ? ed().getAttributes(type).align ?? (wrap === 'topBottom' ? 'center' : 'right') : null
+    // In line with the text, it has no place on the page.
+    ed().chain().focus().updateAttributes(type, wrap ? { wrap, align } : { wrap, align, ...NO_POSITION }).run()
   }),
 )
 $$('[data-img-align]').forEach((b) =>
   b.addEventListener('click', () => {
-    const a = ed().getAttributes('image')
-    ed().chain().focus().updateAttributes('image', { align: b.dataset.imgAlign, wrap: a.wrap ?? 'square' }).run()
+    const type = floatType()
+    const a = ed().getAttributes(type)
+    // Left, center or right of the column replaces an exact offset across the page.
+    ed().chain().focus().updateAttributes(type, { align: b.dataset.imgAlign, wrap: a.wrap ?? 'square', posX: null, alignX: null, relX: null }).run()
   }),
 )
 
@@ -1147,6 +1207,8 @@ const linkUrl = $<HTMLInputElement>('#link-url')
 let linkRange: { from: number; to: number } | null = null
 
 function openLinkDialog() {
+  $('#link-dialog').hidden = false
+  $('#pagenum-dialog').hidden = true
   if (ed().isActive('link')) ed().chain().extendMarkRange('link').run()
   const { from, to } = ed().state.selection
   linkRange = { from, to }
@@ -1175,6 +1237,38 @@ $('#link-dialog').addEventListener('submit', (e) => {
   closeLinkDialog()
 })
 $('#link-cancel').addEventListener('click', closeLinkDialog)
+
+// ================================================================ page number format
+
+let pageNumSection = 0
+function openPageNumberDialog() {
+  pageNumSection = hfSection()
+  const p = sectionHF(editor.state.doc, pageNumSection)
+  $<HTMLSelectElement>('#pagenum-format').value = p.pageFormat ?? 'decimal'
+  $<HTMLInputElement>(p.pageStart == null ? '#pagenum-continue' : '#pagenum-at').checked = true
+  $<HTMLInputElement>('#pagenum-start').value = String(p.pageStart ?? 1)
+  $('#link-dialog').hidden = true
+  $('#pagenum-dialog').hidden = false
+  backdrop.hidden = false
+  $<HTMLSelectElement>('#pagenum-format').focus()
+}
+function closePageNumberDialog() {
+  backdrop.hidden = true
+  ed().commands.focus()
+}
+$('#pagenum-start').addEventListener('focus', () => ($<HTMLInputElement>('#pagenum-at').checked = true))
+$('#pagenum-dialog').addEventListener('submit', (e) => {
+  e.preventDefault()
+  const fmt = $<HTMLSelectElement>('#pagenum-format').value
+  const n = Math.round(Number($<HTMLInputElement>('#pagenum-start').value))
+  const start = $<HTMLInputElement>('#pagenum-at').checked && Number.isFinite(n) ? Math.max(0, Math.min(9999, n)) : null
+  const patch = { pageFormat: fmt === 'decimal' ? null : fmt, pageStart: start }
+  const now = sectionHF(editor.state.doc, pageNumSection)
+  closePageNumberDialog()
+  // A new start can turn a page from odd to even: the open header or footer follows it.
+  if (now.pageFormat !== patch.pageFormat || now.pageStart !== patch.pageStart) reopeningHF(() => editor.view.dispatch(setSectionHF(editor.state.tr, pageNumSection, patch)))
+})
+$('#pagenum-cancel').addEventListener('click', closePageNumberDialog)
 $('#link-remove').addEventListener('click', () => {
   ed().chain().focus().extendMarkRange('link').unsetLink().run()
   closeLinkDialog()
@@ -1356,15 +1450,18 @@ function updateUI() {
   const inTable = ed().isActive('table')
   contextualTab('table', inTable)
   if (inTable) $('[data-cmd="keepRow"]').classList.toggle('on', !!selectedRows()[0]?.node.attrs.cantSplit)
-  const picture = ed().isActive('image')
+  const picture = ed().isActive('image') || ed().isActive('textBox')
   contextualTab('picture', picture)
   if (picture) {
-    const a = ed().getAttributes('image')
+    const a = ed().getAttributes(floatType())
     $$('[data-wrap]').forEach((b) => b.classList.toggle('on', (a.wrap ?? 'inline') === b.dataset.wrap))
     $$('[data-img-align]').forEach((b) => b.classList.toggle('on', !!a.wrap && (a.align ?? 'left') === b.dataset.imgAlign))
   }
   contextualTab('hf', subKind === 'header' || subKind === 'footer', true)
-  $('[data-cmd="titlePage"]').classList.toggle('on', !!editor.state.doc.attrs.titlePage)
+  $('[data-cmd="titlePage"]').classList.toggle('on', sectionHF(editor.state.doc, hfSection()).titlePage)
+  const hf = chrome.openHF()
+  $('[data-cmd="linkPrev"]').classList.toggle('on', !!hf?.linked)
+  $<HTMLButtonElement>('[data-cmd="linkPrev"]').disabled = !hf || hf.sec === 0
   $('[data-cmd="evenOdd"]').classList.toggle('on', !!editor.state.doc.attrs.evenOdd)
   $('[data-cmd="trackChanges"]').classList.toggle('on', review.tracking)
   $('#st-track').hidden = !review.tracking

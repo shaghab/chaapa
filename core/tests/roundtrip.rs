@@ -411,3 +411,289 @@ fn tables_in_columns_get_one_columns_width() {
     // One column of 6.5" text with a 0.5" gap is 3" (288 px).
     assert!(total > 0.0 && total <= 289.0, "table is {total}px wide");
 }
+
+fn part(bytes: &[u8], name: &str) -> String {
+    use std::io::Read;
+    let mut z = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+    let mut s = String::new();
+    z.by_name(name).unwrap().read_to_string(&mut s).unwrap();
+    s
+}
+
+#[test]
+fn each_section_keeps_its_headers_footers_and_numbering() {
+    let page = json!({"width": 8.5, "height": 11.0, "marginTop": 1.0, "marginRight": 1.0, "marginBottom": 1.0, "marginLeft": 1.0});
+    let p = |t: &str| json!({"type": "paragraph", "content": [{"type": "text", "text": t}]});
+    let hf = |t: &str| json!({"type": "doc", "content": [p(t)]});
+    let num = json!({"type": "doc", "content": [{"type": "paragraph", "content": [{"type": "field", "attrs": {"kind": "page"}}]}]});
+    let mut front = page.clone();
+    front["start"] = json!("nextPage");
+    front["headers"] = json!({"default": hf("Front matter")});
+    front["footers"] = json!({"default": num.clone()});
+    front["titlePage"] = json!(true);
+    front["pageStart"] = json!(1);
+    front["pageFormat"] = json!("lowerRoman");
+    let mut middle = page.clone();
+    middle["start"] = json!("nextPage");
+    // Linked: no headers or footers of its own; numbering goes on.
+    let doc = json!({"type": "doc", "attrs": {"headers": {"default": hf("Chapter"), "first": hf("")}, "pageStart": 1}, "content": [
+        p("Title"),
+        {"type": "columns", "attrs": {"count": 2, "space": 0.5}, "content": [p("two"), p("columns")]},
+        {"type": "sectionBreak", "attrs": front},
+        p("Middle"),
+        {"type": "sectionBreak", "attrs": middle},
+        p("Body"),
+    ]});
+    let bytes = chaapa_core::json_to_docx(&json!({"doc": doc, "page": page})).unwrap();
+
+    let xml = part(&bytes, "word/document.xml");
+    let sects: Vec<&str> = xml.split("<w:sectPr>").skip(1).map(|s| s.split("</w:sectPr>").next().unwrap()).collect();
+    // Front matter: before the columns, the columns block, then the middle and last sections.
+    assert_eq!(sects.len(), 4, "{xml}");
+    assert!(sects[0].contains("headerReference") && sects[0].contains("footerReference") && sects[0].contains("<w:titlePg/>"));
+    assert!(sects[0].contains(r#"<w:pgNumType w:fmt="lowerRoman" w:start="1"/>"#), "{}", sects[0]);
+    // The columns block is a Word section of its own, linked to the one before, in the same format.
+    assert!(!sects[1].contains("Reference") && !sects[1].contains("titlePg") && !sects[1].contains("w:start"), "{}", sects[1]);
+    assert!(sects[1].contains(r#"w:fmt="lowerRoman""#), "{}", sects[1]);
+    assert!(!sects[2].contains("Reference") && !sects[2].contains("pgNumType"), "{}", sects[2]);
+    assert_eq!(sects[3].matches("headerReference").count(), 2, "{}", sects[3]);
+    assert!(!sects[3].contains("footerReference") && sects[3].contains(r#"<w:pgNumType w:start="1"/>"#), "{}", sects[3]);
+
+    let back = chaapa_core::docx_to_json(&bytes).unwrap();
+    let d = &back["doc"];
+    assert_eq!(block_types(d), ["paragraph", "columns", "sectionBreak", "paragraph", "sectionBreak", "paragraph"]);
+    let a = &d["content"][2]["attrs"];
+    let mut t = Vec::new();
+    texts(&a["headers"]["default"], &mut t);
+    assert_eq!(t, ["Front matter"]);
+    assert_eq!(find(&a["footers"]["default"], "field").len(), 1);
+    assert_eq!(a["titlePage"], true);
+    assert_eq!(a["pageStart"], 1);
+    assert_eq!(a["pageFormat"], "lowerRoman");
+    let m = &d["content"][4]["attrs"];
+    assert!(m["headers"].is_null() && m["footers"].is_null() && m["pageStart"].is_null() && m["pageFormat"].is_null(), "{m}");
+    let mut t = Vec::new();
+    texts(&d["attrs"]["headers"]["default"], &mut t);
+    assert_eq!(t, ["Chapter"]);
+    // An emptied header of its own stays: it hides the previous section's.
+    assert!(d["attrs"]["headers"]["first"].is_object());
+    assert_eq!(d["attrs"]["pageStart"], 1);
+    assert!(d["attrs"]["footers"].is_null() && d["attrs"]["titlePage"].is_null());
+
+    // And again, unchanged.
+    let again = chaapa_core::docx_to_json(&chaapa_core::json_to_docx(&back).unwrap()).unwrap();
+    assert_eq!(again["doc"], back["doc"]);
+}
+
+#[test]
+fn a_word_section_without_references_is_linked() {
+    // Word: section 2 has no header of its own, so it shows section 1's.
+    let w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+    let body = format!(
+        r#"{}<w:p><w:pPr><w:sectPr><w:headerReference w:type="default" r:id="rH1"/><w:pgNumType w:start="3" w:fmt="upperLetter"/></w:sectPr></w:pPr></w:p>{}<w:sectPr/>"#,
+        para("One"),
+        para("Two")
+    );
+    use std::io::Write;
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let opt = zip::write::SimpleFileOptions::default();
+    let mut put = |name: &str, s: String| {
+        zip.start_file(name, opt).unwrap();
+        zip.write_all(s.as_bytes()).unwrap();
+    };
+    put("[Content_Types].xml", r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#.into());
+    put("_rels/.rels", r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#.into());
+    put("word/_rels/document.xml.rels", r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rH1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/></Relationships>"#.into());
+    put("word/header1.xml", format!(r#"<?xml version="1.0"?><w:hdr xmlns:w="{w}"><w:p><w:r><w:t>Shared</w:t></w:r></w:p></w:hdr>"#));
+    put("word/document.xml", format!(r#"<?xml version="1.0"?><w:document xmlns:w="{w}" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>{body}</w:body></w:document>"#));
+    let bytes = zip.finish().unwrap().into_inner();
+    let r = chaapa_core::docx_to_json(&bytes).unwrap();
+    let d = &r["doc"];
+    assert_eq!(block_types(d), ["paragraph", "sectionBreak", "paragraph"]);
+    let a = &d["content"][1]["attrs"];
+    let mut t = Vec::new();
+    texts(&a["headers"]["default"], &mut t);
+    assert_eq!(t, ["Shared"]);
+    assert_eq!(a["pageStart"], 3);
+    assert_eq!(a["pageFormat"], "upperLetter");
+    // The last section has none of its own: linked, and numbered on.
+    assert!(d["attrs"]["headers"].is_null() && d["attrs"]["pageStart"].is_null(), "{}", d["attrs"]);
+}
+
+#[test]
+fn floating_pictures_and_text_boxes_keep_their_place() {
+    let page = json!({"width": 8.5, "height": 11.0, "marginTop": 1.0, "marginRight": 1.0, "marginBottom": 1.0, "marginLeft": 1.0});
+    // A 1x1 PNG.
+    let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    let p = |t: &str| json!({"type": "paragraph", "content": [{"type": "text", "text": t}]});
+    let doc = json!({"type": "doc", "content": [
+        {"type": "paragraph", "content": [
+            {"type": "text", "text": "Logo"},
+            {"type": "image", "attrs": {"src": png, "width": 100, "height": 50, "wrap": "behind", "align": "left", "relX": "page", "posX": 300.5, "relY": "page", "posY": 200.0}},
+            {"type": "image", "attrs": {"src": png, "width": 80, "height": 40, "wrap": "square", "align": "right", "relX": "margin", "alignX": "right", "relY": "paragraph", "posY": 12.0}},
+        ]},
+        {"type": "textBox", "attrs": {"width": 150, "wrap": "front", "align": "left", "relX": "column", "posX": 50.0, "relY": "margin", "alignY": "bottom"}, "content": [p("Boxed")]},
+        {"type": "textBox", "attrs": {"width": 120}, "content": [p("In line")]},
+        p("End"),
+    ]});
+    let bytes = chaapa_core::json_to_docx(&json!({"doc": doc, "page": page})).unwrap();
+    let xml = part(&bytes, "word/document.xml");
+    assert!(xml.contains(r#"<wp:positionH relativeFrom="page"><wp:posOffset>2862263</wp:posOffset>"#), "{xml}");
+    assert!(xml.contains(r#"behindDoc="1""#) && xml.contains(r#"<wp:positionH relativeFrom="margin"><wp:align>right</wp:align>"#));
+    assert!(xml.contains(r#"<wp:positionV relativeFrom="margin"><wp:align>bottom</wp:align>"#));
+    assert_eq!(xml.matches("<wp:anchor ").count(), 3, "{xml}");
+    assert_eq!(xml.matches("<wp:inline ").count(), 1);
+
+    let back = chaapa_core::docx_to_json(&bytes).unwrap();
+    let d = &back["doc"];
+    let imgs = find(d, "image");
+    assert_eq!(imgs.len(), 2);
+    let a = &imgs[0]["attrs"];
+    assert_eq!((a["wrap"].as_str(), a["relX"].as_str(), a["relY"].as_str()), (Some("behind"), Some("page"), Some("page")));
+    assert_eq!((a["posX"].as_f64(), a["posY"].as_f64()), (Some(300.5), Some(200.0)));
+    let b = &imgs[1]["attrs"];
+    assert_eq!((b["wrap"].as_str(), b["align"].as_str(), b["alignX"].as_str(), b["posY"].as_f64()), (Some("square"), Some("right"), Some("right"), Some(12.0)));
+    let boxes = find(d, "textBox");
+    assert_eq!(boxes.len(), 2);
+    let t = &boxes[0]["attrs"];
+    assert_eq!((t["wrap"].as_str(), t["relX"].as_str(), t["posX"].as_f64(), t["relY"].as_str(), t["alignY"].as_str()), (Some("front"), Some("column"), Some(50.0), Some("margin"), Some("bottom")));
+    assert!(boxes[1]["attrs"]["wrap"].is_null(), "{}", boxes[1]["attrs"]);
+    // And again, unchanged.
+    let again = chaapa_core::docx_to_json(&chaapa_core::json_to_docx(&back).unwrap()).unwrap();
+    assert_eq!(find(&again["doc"], "image"), imgs);
+    assert_eq!(find(&again["doc"], "textBox"), boxes);
+}
+
+#[test]
+fn a_vml_text_box_keeps_its_place() {
+    let body = r#"<w:p><w:r><w:pict><v:shape xmlns:v="urn:schemas-microsoft-com:vml" style="position:absolute;margin-left:36pt;margin-top:1in;width:150pt;height:50pt;z-index:-1;mso-position-horizontal-relative:page;mso-position-vertical-relative:margin"><v:textbox><w:txbxContent><w:p><w:r><w:t>Old box</w:t></w:r></w:p></w:txbxContent></v:textbox><w10:wrap xmlns:w10="urn:schemas-microsoft-com:office:word" type="none"/></v:shape></w:pict></w:r></w:p>"#;
+    let r = chaapa_core::docx_to_json(&docx(body, None)).unwrap();
+    let boxes = find(&r["doc"], "textBox");
+    assert_eq!(boxes.len(), 1);
+    let a = &boxes[0]["attrs"];
+    assert_eq!((a["wrap"].as_str(), a["relX"].as_str(), a["relY"].as_str()), (Some("behind"), Some("page"), Some("margin")));
+    assert_eq!((a["posX"].as_f64(), a["posY"].as_f64(), a["width"].as_i64()), (Some(48.0), Some(96.0), Some(200)));
+}
+
+#[test]
+fn a_vml_box_placed_from_a_margin_area_keeps_its_reference() {
+    let body = r#"<w:p><w:r><w:pict><v:shape xmlns:v="urn:schemas-microsoft-com:vml" style="position:absolute;margin-left:0;margin-top:0;width:50pt;height:50pt;z-index:2;mso-position-horizontal-relative:right-margin-area;mso-position-vertical-relative:bottom-margin-area"><v:textbox><w:txbxContent><w:p><w:r><w:t>Note</w:t></w:r></w:p></w:txbxContent></v:textbox></v:shape></w:pict></w:r></w:p>"#;
+    let r = chaapa_core::docx_to_json(&docx(body, None)).unwrap();
+    let a = &find(&r["doc"], "textBox")[0]["attrs"];
+    assert_eq!((a["relX"].as_str(), a["relY"].as_str()), (Some("rightMargin"), Some("bottomMargin")), "{a}");
+}
+
+#[test]
+fn a_floating_text_box_stays_in_its_paragraph() {
+    let page = json!({"width": 8.5, "height": 11.0, "marginTop": 1.0, "marginRight": 1.0, "marginBottom": 1.0, "marginLeft": 1.0});
+    let p = |t: &str| json!({"type": "paragraph", "content": [{"type": "text", "text": t}]});
+    let fl = |t: &str| json!({"type": "textBox", "attrs": {"width": 150, "wrap": "square", "align": "left", "relX": "column", "posX": 0.0, "relY": "paragraph", "posY": 0.0}, "content": [p(t)]});
+    let doc = json!({"type": "doc", "content": [
+        p("Anchor"), fl("First"), fl("Second"),
+        {"type": "textBox", "attrs": {"width": 120}, "content": [p("In line")]},
+        p("End"),
+    ]});
+    let bytes = chaapa_core::json_to_docx(&json!({"doc": doc, "page": page})).unwrap();
+    let xml = part(&bytes, "word/document.xml");
+    // Both floating boxes are drawn in the paragraph they are measured from.
+    // (No paragraph starts between "Anchor" and each box, the box's own text aside.)
+    let after = &xml[xml.find(">Anchor<").unwrap()..];
+    let first = after.find("<wp:anchor ").unwrap();
+    assert!(!after[..first].contains("<w:p>") && !after[..first].contains("<w:p "), "{xml}");
+    let rest = &after[after.find("</mc:AlternateContent>").unwrap()..];
+    let second = rest.find("<wp:anchor ").unwrap();
+    assert!(!rest[..second].contains("<w:p>") && !rest[..second].contains("<w:p "), "{xml}");
+    // The box in line keeps a paragraph of its own.
+    let third = &rest[rest.find("</mc:AlternateContent>").unwrap()..];
+    assert!(third[..third.find("<wp:inline ").unwrap()].contains("<w:p>"));
+    let back = chaapa_core::docx_to_json(&bytes).unwrap();
+    assert_eq!(block_types(&back["doc"]), ["paragraph", "textBox", "textBox", "textBox", "paragraph"]);
+    let mut t = Vec::new();
+    texts(&back["doc"]["content"][0], &mut t);
+    assert_eq!(t, ["Anchor"]);
+}
+
+#[test]
+fn a_floating_text_box_that_starts_a_section_stays_in_it() {
+    let page = json!({"width": 8.5, "height": 11.0, "marginTop": 1.0, "marginRight": 1.0, "marginBottom": 1.0, "marginLeft": 1.0});
+    let mut next = page.clone();
+    next["start"] = json!("nextPage");
+    let p = |t: &str| json!({"type": "paragraph", "content": [{"type": "text", "text": t}]});
+    let fl = json!({"type": "textBox", "attrs": {"width": 150, "wrap": "square", "align": "left", "relX": "column", "posX": 0.0, "relY": "paragraph", "posY": 0.0}, "content": [p("Box")]});
+    let doc = json!({"type": "doc", "content": [
+        p("Before"), {"type": "sectionBreak", "attrs": next}, fl, p("After"),
+    ]});
+    let bytes = chaapa_core::json_to_docx(&json!({"doc": doc, "page": page})).unwrap();
+    let xml = part(&bytes, "word/document.xml");
+    // The box is drawn after the paragraph that ends the first section.
+    assert!(xml.find("<wp:anchor ").unwrap() > xml.find("</w:sectPr>").unwrap(), "{xml}");
+    let back = chaapa_core::docx_to_json(&bytes).unwrap();
+    assert_eq!(block_types(&back["doc"]), ["paragraph", "sectionBreak", "textBox", "paragraph"]);
+}
+
+#[test]
+fn a_text_box_in_line_keeps_its_place_around_a_floating_picture() {
+    let page = json!({"width": 8.5, "height": 11.0, "marginTop": 1.0, "marginRight": 1.0, "marginBottom": 1.0, "marginLeft": 1.0});
+    let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    let doc = json!({"type": "doc", "content": [
+        {"type": "paragraph", "content": [{"type": "text", "text": "Before"}]},
+        {"type": "textBox", "attrs": {"width": 200}, "content": [{"type": "paragraph", "content": [
+            {"type": "text", "text": "Inside"},
+            {"type": "image", "attrs": {"src": png, "width": 40, "height": 20, "wrap": "behind", "align": "left", "relX": "page", "posX": 300.0, "relY": "page", "posY": 200.0}},
+        ]}]},
+    ]});
+    let bytes = chaapa_core::json_to_docx(&json!({"doc": doc, "page": page})).unwrap();
+    let back = chaapa_core::docx_to_json(&bytes).unwrap();
+    let boxes = find(&back["doc"], "textBox");
+    assert_eq!(boxes.len(), 1);
+    // The box stays in line: the picture's position is the picture's alone.
+    let a = &boxes[0]["attrs"];
+    assert!(a.get("wrap").is_none_or(|w| w.is_null()) && a.get("posX").is_none_or(|v| v.is_null()), "{a}");
+    let imgs = find(&back["doc"], "image");
+    assert_eq!(imgs.len(), 1);
+    assert_eq!(imgs[0]["attrs"]["wrap"], "behind");
+}
+
+#[test]
+fn a_drawing_placed_from_a_margin_area_keeps_its_reference() {
+    let page = json!({"width": 8.5, "height": 11.0, "marginTop": 1.0, "marginRight": 1.0, "marginBottom": 1.0, "marginLeft": 1.0});
+    let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    let doc = json!({"type": "doc", "content": [{"type": "paragraph", "content": [
+        {"type": "text", "text": "Text"},
+        {"type": "image", "attrs": {"src": png, "width": 40, "height": 20, "wrap": "front", "align": "left", "relX": "rightMargin", "posX": 0.0, "relY": "bottomMargin", "alignY": "center"}},
+    ]}]});
+    let bytes = chaapa_core::json_to_docx(&json!({"doc": doc, "page": page})).unwrap();
+    let xml = part(&bytes, "word/document.xml");
+    assert!(xml.contains(r#"<wp:positionH relativeFrom="rightMargin"><wp:posOffset>0</wp:posOffset>"#), "{xml}");
+    assert!(xml.contains(r#"<wp:positionV relativeFrom="bottomMargin"><wp:align>center</wp:align>"#), "{xml}");
+    let back = chaapa_core::docx_to_json(&bytes).unwrap();
+    let a = &find(&back["doc"], "image")[0]["attrs"];
+    assert_eq!((a["relX"].as_str(), a["posX"].as_f64(), a["relY"].as_str(), a["alignY"].as_str()), (Some("rightMargin"), Some(0.0), Some("bottomMargin"), Some("center")), "{a}");
+}
+
+#[test]
+fn a_floating_text_box_after_a_non_paragraph_gets_its_own() {
+    let page = json!({"width": 8.5, "height": 11.0, "marginTop": 1.0, "marginRight": 1.0, "marginBottom": 1.0, "marginLeft": 1.0});
+    let p = |t: &str| json!({"type": "paragraph", "content": [{"type": "text", "text": t}]});
+    let fl = |t: &str| json!({"type": "textBox", "attrs": {"width": 150, "wrap": "behind", "align": "left", "relX": "column", "posX": 0.0, "relY": "paragraph", "posY": 10.0}, "content": [p(t)]});
+    for before in [
+        json!({"type": "codeBlock", "content": [{"type": "text", "text": "code"}]}),
+        json!({"type": "horizontalRule"}),
+        json!({"type": "pageBreak"}),
+    ] {
+        let doc = json!({"type": "doc", "content": [p("Top"), before.clone(), fl("Box"), p("End")]});
+        let bytes = chaapa_core::json_to_docx(&json!({"doc": doc, "page": page})).unwrap();
+        let xml = part(&bytes, "word/document.xml");
+        // The box opens a paragraph of its own: one starts right before its drawing.
+        let at = xml.find("<wp:anchor ").unwrap();
+        let start = xml[..at].rfind("<w:p>").unwrap();
+        assert!(!xml[start..at].contains("</w:p>"), "{before}: {xml}");
+        assert!(xml[start..at].starts_with("<w:p><w:r>"), "{before}: {}", &xml[start..at]);
+    }
+    // After a list, it still goes into the list's last paragraph, as the editor measures it.
+    let list = json!({"type": "bulletList", "content": [{"type": "listItem", "content": [p("Item")]}]});
+    let doc = json!({"type": "doc", "content": [list, fl("Box"), p("End")]});
+    let xml = part(&chaapa_core::json_to_docx(&json!({"doc": doc, "page": page})).unwrap(), "word/document.xml");
+    let after = &xml[xml.find(">Item<").unwrap()..];
+    assert!(!after[..after.find("<wp:anchor ").unwrap()].contains("<w:p>"), "{xml}");
+}

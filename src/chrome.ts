@@ -1,7 +1,7 @@
 // Everything drawn around the text on each page: headers, footers, footnote
 // areas and the comments pane, plus the small editors used to change them.
 import { Editor, type AnyExtension } from '@tiptap/core'
-import { PAGE_GAP, NOTE_SEPARATOR, sectionsOf, toPx, type PageInfo, type NoteSize } from './extensions'
+import { PAGE_GAP, NOTE_SEPARATOR, sectionsOf, sectionHF, setSectionHF, formatPageNumber, toPx, type PageInfo, type NoteSize, type SectionHF } from './extensions'
 import { collectNotes, commentRanges, fields, refreshFields, renderBlocks, roman, type Comment } from './features'
 import type { PageSetup } from './api'
 
@@ -20,6 +20,8 @@ export interface ChromeContext {
   /** Something was typed that will become part of the document. */
   markDirty: () => void
   author: () => { name: string; initials: string }
+  /** Places the floating pictures and text boxes of a drawn header or footer. */
+  placeStatic?: (root: HTMLElement, page: number) => void
 }
 
 const px = (inches: number) => inches * 96
@@ -42,11 +44,48 @@ export function setupChrome(ctx: ChromeContext) {
   measurer.className = 'ProseMirror note-measure'
   document.body.appendChild(measurer)
 
-  let info: PageInfo = { pages: 1, notes: [[]], geoms: [{ ...toPx(ctx.page()), top: 0 }] }
+  let info: PageInfo = { pages: 1, notes: [[]], geoms: [{ ...toPx(ctx.page()), top: 0 }], secs: [0] }
   let lastSig = ''
   let sub: { key: string; kind: SubKind; host: HTMLElement; editor: Editor; start: string; commit: (blocks: any[]) => void } | null = null
 
-  const attrs = () => editor.state.doc.attrs as { headers: any; footers: any; titlePage: boolean; evenOdd: boolean; comments: Record<string, Comment> | null }
+  const attrs = () => editor.state.doc.attrs as { evenOdd: boolean; comments: Record<string, Comment> | null }
+  /** Every section's own headers, footers and numbering, for the current document. */
+  let hfCache: { doc: unknown; list: SectionHF[] } | null = null
+  const hfs = () => {
+    const doc = editor.state.doc
+    if (hfCache?.doc !== doc) {
+      const n = sectionsOf(doc, ctx.page()).length
+      hfCache = { doc, list: Array.from({ length: n }, (_, k) => sectionHF(doc, k)) }
+    }
+    return hfCache.list
+  }
+  const secOf = (page: number) => Math.min(info.secs[Math.min(page, info.secs.length - 1)] ?? 0, hfs().length - 1)
+  /** Page i's number: on from the page before, or restarted where its section's first page asks. */
+  const numbers = () => {
+    const list = hfs()
+    const out: number[] = []
+    for (let i = 0; i < info.pages; i++) {
+      const s = secOf(i)
+      const first = i === 0 || secOf(i - 1) !== s
+      const start = list[s]?.pageStart
+      out.push(first && start != null ? start : i === 0 ? 1 : out[i - 1] + 1)
+    }
+    return out
+  }
+  /**
+   * The header or footer a section shows for a kind: its own, or else the one it
+   * is linked to in an earlier section. `src` is the section that holds it (the
+   * first section when none does).
+   */
+  const resolveHF = (slot: Slot, sec: number, kind: string) => {
+    const key = slot === 'header' ? 'headers' : 'footers'
+    const list = hfs()
+    for (let j = Math.min(sec, list.length - 1); j >= 0; j--) {
+      const part = list[j][key]?.[kind]
+      if (part) return { part, src: j }
+    }
+    return { part: undefined, src: 0 }
+  }
   /** Page i's size and margins (px), and how far down the paper it starts, gaps left out. */
   const geometry = (i: number) => {
     const g = info.geoms[Math.min(i, info.geoms.length - 1)] ?? { ...toPx(ctx.page()), top: 0 }
@@ -58,21 +97,25 @@ export function setupChrome(ctx: ChromeContext) {
     while (i + 1 < info.pages && geometry(i + 1).top + (i + 1) * PAGE_GAP <= y) i++
     return i
   }
-  /** Which header or footer a page uses. */
-  const kindFor = (page: number) => {
-    const a = attrs()
-    if (page === 0 && a.titlePage) return 'first'
-    if (a.evenOdd && page % 2 === 1) return 'even'
+  /** Which header or footer a page uses: its section's first page, an even page, or the default. */
+  const kindFor = (page: number, nums = numbers()) => {
+    const s = secOf(page)
+    if ((page === 0 || secOf(page - 1) !== s) && hfs()[s]?.titlePage) return 'first'
+    if (attrs().evenOdd && (nums[page] ?? page + 1) % 2 === 0) return 'even'
     return 'default'
   }
 
   fields.resolve = (kind, el) => {
     if (kind === 'pages') return String(info.pages)
     const host = el.closest<HTMLElement>('[data-page]')
-    if (host) return String(Number(host.dataset.page) + 1)
-    const r = el.getBoundingClientRect()
-    const y = (r.top - paper.getBoundingClientRect().top) / ctx.zoom()
-    return String(pageAt(y) + 1)
+    let page: number
+    if (host) page = Number(host.dataset.page)
+    else {
+      const r = el.getBoundingClientRect()
+      page = pageAt((r.top - paper.getBoundingClientRect().top) / ctx.zoom())
+    }
+    page = Math.max(0, Math.min(page, info.pages - 1))
+    return formatPageNumber(numbers()[page] ?? page + 1, hfs()[secOf(page)]?.pageFormat ?? null)
   }
 
   // ---------------------------------------------------------------- notes
@@ -119,7 +162,9 @@ export function setupChrome(ctx: ChromeContext) {
     if (next) info = next
     const a = attrs()
     const footnotes = collectNotes(editor.state.doc, 'footnote')
-    const sig = JSON.stringify([info, a.headers, a.footers, a.titlePage, a.evenOdd, footnotes.map((f) => f.node.attrs.content)])
+    const list = hfs()
+    const nums = numbers()
+    const sig = JSON.stringify([info, list, a.evenOdd, footnotes.map((f) => f.node.attrs.content)])
     refreshFields(editor.view.dom)
     if (sig === lastSig) return
     lastSig = sig
@@ -143,13 +188,17 @@ export function setupChrome(ctx: ChromeContext) {
         if (sub?.key === key) el = sub.host
         else {
           el = document.createElement('div')
-          const part = (slot === 'header' ? a.headers : a.footers)?.[kindFor(i)]
-          el.appendChild(renderBlocks(editor.schema, part?.content))
+          el.appendChild(renderBlocks(editor.schema, resolveHF(slot, secOf(i), kindFor(i, nums)).part?.content))
         }
+        const kind = kindFor(i, nums)
+        const s = secOf(i)
         el.className = `hf ${slot} ProseMirror${sub?.key === key ? ' editing' : ''}`
         el.dataset.page = String(i)
         el.dataset.slot = slot
-        el.dataset.label = `${kindFor(i) === 'first' ? 'First Page ' : kindFor(i) === 'even' ? 'Even Page ' : a.evenOdd ? 'Odd Page ' : ''}${slot === 'header' ? 'Header' : 'Footer'}`
+        el.dataset.label = `${kind === 'first' ? 'First Page ' : kind === 'even' ? 'Even Page ' : a.evenOdd ? 'Odd Page ' : ''}${slot === 'header' ? 'Header' : 'Footer'}${list.length > 1 ? ` -Section ${s + 1}-` : ''}`
+        // Linked to an earlier section's: Word's "Same as Previous".
+        if (s > 0 && resolveHF(slot, s, kind).src !== s) el.dataset.same = 'Same as Previous'
+        else delete el.dataset.same
         el.style.left = `${g.ml}px`
         el.style.width = `${g.W - g.ml - g.mr}px`
         el.style.top = slot === 'header' ? `calc(${pageTop} + 0.5in)` : `calc(${pageBottom} - 0.5in)`
@@ -160,6 +209,7 @@ export function setupChrome(ctx: ChromeContext) {
       if (notes.length) {
         const box = document.createElement('div')
         box.className = 'page-notes ProseMirror'
+        box.dataset.page = String(i)
         box.style.left = `${g.ml}px`
         box.style.width = `${g.W - g.ml - g.mr}px`
         box.style.top = `calc(${pageBottom} - ${g.mb}px)`
@@ -174,6 +224,11 @@ export function setupChrome(ctx: ChromeContext) {
     }
     layer.replaceChildren(...out)
     sheets.replaceChildren(...sheetEls)
+    for (const el of out) {
+      if (el.classList.contains('hf') && !el.classList.contains('editing')) ctx.placeStatic?.(el, Number(el.dataset.page))
+      // A note's text as drawn, not the one open in an editor (that one is placed as it is edited).
+      else if (el.classList.contains('page-notes')) for (const n of el.querySelectorAll<HTMLElement>(':scope > .note')) if (!n.querySelector('.ProseMirror')) ctx.placeStatic?.(n, Number(el.dataset.page))
+    }
     renderComments()
   }
 
@@ -236,13 +291,17 @@ export function setupChrome(ctx: ChromeContext) {
     if (!host) return
     const kind = kindFor(page)
     const key = slot === 'header' ? 'headers' : 'footers'
-    const part = attrs()[key]?.[kind]
+    // A linked header is the earlier section's: typing in it changes that one, as in Word.
+    const { part, src } = resolveHF(slot, secOf(page), kind)
     open(slot, `${slot}:${page}`, host, part?.content, (blocks) => {
-      const map = { ...(attrs()[key] ?? {}) }
-      if (blank(blocks)) delete map[kind]
-      else map[kind] = { type: 'doc', content: blocks }
+      const own = hfs()[src]?.[key] ?? null
+      const map = { ...(own ?? {}) }
+      // Emptied: the first section has no header then; a later one keeps an empty
+      // one of its own, so it doesn't go back to showing the previous section's.
+      if (blank(blocks) && src === 0) delete map[kind]
+      else map[kind] = { type: 'doc', content: blank(blocks) ? [{ type: 'paragraph' }] : blocks }
       const value = Object.keys(map).length ? map : null
-      if (JSON.stringify(value) !== JSON.stringify(attrs()[key])) editor.view.dispatch(editor.state.tr.setDocAttribute(key, value))
+      if (JSON.stringify(value) !== JSON.stringify(own)) editor.view.dispatch(setSectionHF(editor.state.tr, src, { [key]: value }))
     })
     host.scrollIntoView({ block: 'nearest' })
   }
@@ -453,9 +512,38 @@ export function setupChrome(ctx: ChromeContext) {
     if (!paneFrame) paneFrame = requestAnimationFrame(() => ((paneFrame = 0), renderComments()))
   })
 
+  /** The open header or footer: its page, section and kind, and whether it is linked to the previous section's. */
+  function openHF() {
+    if (!sub || (sub.kind !== 'header' && sub.kind !== 'footer')) return null
+    const page = Number(sub.host.dataset.page ?? 0)
+    const slot = sub.kind as Slot
+    const sec = secOf(page)
+    const kind = kindFor(page)
+    return { slot, page, sec, kind, linked: sec > 0 && resolveHF(slot, sec, kind).src !== sec }
+  }
+
+  /** Word's "Link to Previous" for the open header or footer. */
+  function setLinked(link: boolean) {
+    const o = openHF()
+    if (!o || o.sec === 0 || o.linked === link) return
+    close()
+    const key = o.slot === 'header' ? 'headers' : 'footers'
+    const map = { ...(hfs()[o.sec][key] ?? {}) }
+    if (link) delete map[o.kind]
+    // Unlinked, the section starts with a copy of what it showed.
+    else map[o.kind] = resolveHF(o.slot, o.sec, o.kind).part ?? { type: 'doc', content: [{ type: 'paragraph' }] }
+    editor.view.dispatch(setSectionHF(editor.state.tr, o.sec, { [key]: Object.keys(map).length ? map : null }))
+    render()
+    editHeaderFooter(o.slot, o.page)
+  }
+
   return {
     render,
     measureNotes,
+    openHF,
+    setLinked,
+    /** The section page i starts in. */
+    sectionOfPage: secOf,
     flush,
     close,
     editHeaderFooter,

@@ -24,6 +24,9 @@ export const WordDocument = Document.extend({
       headers: { default: null },
       footers: { default: null },
       titlePage: { default: false },
+      // The last section's page numbering (SectionHF); earlier sections keep theirs on their breaks.
+      pageStart: { default: null },
+      pageFormat: { default: null },
       evenOdd: { default: false },
       comments: { default: null },
     }
@@ -355,6 +358,29 @@ export function resolveChanges(state: EditorState, accept: boolean, all: boolean
 
 // ------------------------------------------------------------------ text boxes
 
+/**
+ * Where a floating picture or text box sits, as Word keeps it: how text wraps
+ * (null: in line), a side, and on each axis an offset in px (or an alignment)
+ * from the page, its margins, the column or the paragraph.
+ */
+export const FLOAT_ATTRS = ['wrap', 'align', 'posX', 'posY', 'relX', 'relY', 'alignX', 'alignY'] as const
+const dataName = (k: string) => `data-${k.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}`
+const floatAttrs = () =>
+  Object.fromEntries(
+    FLOAT_ATTRS.map((k) => [
+      k,
+      {
+        default: null,
+        parseHTML: (el: HTMLElement) => {
+          const v = el.getAttribute(dataName(k))
+          if (v === null || v === '') return null
+          return k === 'posX' || k === 'posY' ? (Number.isFinite(Number(v)) ? Number(v) : null) : v
+        },
+        renderHTML: (a: Record<string, unknown>) => (a[k] == null ? {} : { [dataName(k)]: String(a[k]) }),
+      },
+    ]),
+  )
+
 export const TextBox = Node.create({
   name: 'textBox',
   group: 'block',
@@ -367,9 +393,16 @@ export const TextBox = Node.create({
       parseHTML: (el) => Number(el.getAttribute('data-width')) || null,
       renderHTML: (a) => (a.width ? { 'data-width': a.width, style: `width:${a.width}px` } : {}),
     },
+    ...floatAttrs(),
   }),
   parseHTML: () => [{ tag: 'div[data-text-box]' }],
-  renderHTML: ({ HTMLAttributes }) => ['div', mergeAttributes(HTMLAttributes, { 'data-text-box': '', class: 'text-box' }), 0],
+  // An outer block holds the box: in the text flow even when the box itself is
+  // placed on the page, so the box moves with the text around it.
+  renderHTML: ({ HTMLAttributes }) => [
+    'div',
+    { class: 'text-box-anchor' },
+    ['div', mergeAttributes(HTMLAttributes, { 'data-text-box': '', class: 'text-box' }), 0],
+  ],
 })
 
 // ------------------------------------------------------------------ pictures
@@ -379,23 +412,36 @@ export const WordImage = Image.extend({
   addAttributes() {
     return {
       ...this.parent?.(),
-      wrap: { default: null, renderHTML: () => ({}), parseHTML: () => null },
-      align: { default: null, renderHTML: () => ({}), parseHTML: () => null },
+      ...floatAttrs(),
       // Original EMF/WMF bytes (base64), saved back unchanged.
       original: { default: null, renderHTML: () => ({}), parseHTML: () => null },
       originalType: { default: null, renderHTML: () => ({}), parseHTML: () => null },
     }
   },
   addProseMirrorPlugins() {
+    // Floating objects are found by this key (editor id + position) to be placed on the page.
+    const id = `f${++floatEditors}-`
     return [
       ...(this.parent?.() ?? []),
       new Plugin({
         props: {
           decorations: (state) => {
             const decos: Decoration[] = []
-            state.doc.descendants((node, pos) => {
-              if (node.type.name === 'image' && node.attrs.wrap) {
-                decos.push(Decoration.node(pos, pos + 1, { class: `wrap wrap-${node.attrs.wrap} align-${node.attrs.align || 'left'}` }))
+            state.doc.descendants((node, pos, parent) => {
+              const name = node.type.name
+              if ((name === 'image' || name === 'textBox') && node.attrs.wrap) {
+                const abs = node.attrs.wrap === 'behind' || node.attrs.wrap === 'front'
+                decos.push(
+                  Decoration.node(pos, pos + node.nodeSize, {
+                    class: `wrap wrap-${node.attrs.wrap} align-${node.attrs.align || 'left'}${abs ? ' fl-abs' : ''}`,
+                    'data-fl': `${id}${pos}`,
+                  }),
+                )
+                // A picture placed on the page is measured from its paragraph.
+                if (abs && name === 'image' && parent?.isTextblock) {
+                  const at = state.doc.resolve(pos)
+                  decos.push(Decoration.node(at.before(), at.after(), { class: 'fl-anchor' }))
+                }
               }
               return node.isBlock
             })
@@ -406,6 +452,7 @@ export const WordImage = Image.extend({
     ]
   },
 })
+let floatEditors = 0
 
 // ------------------------------------------------------------------ line metrics
 
