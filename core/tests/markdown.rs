@@ -1,0 +1,305 @@
+use serde_json::{json, Value};
+use std::path::Path;
+
+const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
+
+fn sample() -> String {
+    std::fs::read_to_string(format!("{FIXTURES}/sample.md")).unwrap()
+}
+
+fn open(text: &str) -> Value {
+    chaapa_core::md_to_json(text, Some(Path::new(FIXTURES)))
+}
+
+fn save(r: &Value) -> String {
+    chaapa_core::json_to_md(&json!({"doc": r["doc"], "md": r["md"]})).text
+}
+
+fn find<'a>(v: &'a Value, ty: &str) -> Vec<&'a Value> {
+    let mut out = Vec::new();
+    if v["type"] == ty {
+        out.push(v);
+    }
+    for c in v["content"].as_array().into_iter().flatten() {
+        out.extend(find(c, ty));
+    }
+    for c in v["attrs"]["content"].as_array().into_iter().flatten() {
+        out.extend(find(c, ty));
+    }
+    out
+}
+
+fn text(v: &Value) -> String {
+    match v["text"].as_str() {
+        Some(t) => t.to_string(),
+        None => v["content"].as_array().into_iter().flatten().map(text).collect(),
+    }
+}
+
+/// Opens and saves with no edits: the file comes back byte for byte.
+fn unchanged(src: &str) {
+    let r = open(src);
+    assert_eq!(save(&r), src, "unchanged save differs for:\n{src}");
+}
+
+/// Saved afresh (as a new file would be), then opened again: the same document.
+fn fresh(doc: &Value) -> (String, Value) {
+    let md = chaapa_core::json_to_md(&json!({"doc": doc})).text;
+    let back = open(&md)["doc"].clone();
+    (md, back)
+}
+
+#[test]
+fn reads_the_parts_of_a_markdown_file() {
+    let r = open(&sample());
+    let doc = &r["doc"];
+    assert_eq!(r["view"], "pageless");
+    let types: Vec<&str> = doc["content"].as_array().unwrap().iter().map(|b| b["type"].as_str().unwrap()).collect();
+    assert_eq!(
+        types,
+        ["heading", "paragraph", "bulletList", "orderedList", "taskList", "blockquote", "codeBlock", "codeBlock", "table", "htmlBlock", "paragraph", "htmlBlock", "paragraph", "horizontalRule"],
+        "{doc}"
+    );
+    let first = &doc["content"][1];
+    let marks = |t: &str| {
+        first["content"].as_array().unwrap().iter().find(|n| n["text"] == t).map(|n| n["marks"].clone()).unwrap_or(Value::Null)
+    };
+    assert_eq!(marks("emphasis"), json!([{"type": "italic"}]));
+    assert_eq!(marks("strong"), json!([{"type": "bold"}]));
+    assert_eq!(marks("gone"), json!([{"type": "strike"}]));
+    assert_eq!(marks("code"), json!([{"type": "code"}]));
+    assert_eq!(marks("link")[0]["attrs"]["href"], "https://example.com/docs");
+    assert!(find(first, "hardBreak").len() == 1);
+    assert!(text(first).contains("[link][docs]") || text(first).contains("link. A soft"), "a soft break is a space: {}", text(first));
+
+    let list = &doc["content"][2];
+    let item2 = &list["content"][1]["content"][0]["content"];
+    let u = item2.as_array().unwrap().iter().find(|n| n["text"] == "underline").unwrap();
+    assert_eq!(u["marks"], json!([{"type": "underline"}]));
+    assert!(item2.as_array().unwrap().iter().any(|n| n["text"] == "2" && n["marks"] == json!([{"type": "subscript"}])));
+    assert_eq!(find(list, "bulletList").len(), 2, "nested list");
+    let ordered = &doc["content"][3];
+    assert_eq!(ordered["attrs"]["start"], 1);
+    assert_eq!(ordered["content"][0]["content"][0]["attrs"]["spaceAfter"], 8, "a loose list's items have room");
+    let tasks = &doc["content"][4];
+    assert_eq!(tasks["content"][0]["attrs"]["checked"], true);
+    assert_eq!(tasks["content"][1]["attrs"]["checked"], false);
+    assert_eq!(find(&doc["content"][5], "blockquote").len(), 2, "nested quote");
+    assert_eq!(doc["content"][6]["attrs"]["language"], "rust");
+    assert_eq!(text(&doc["content"][6]), "fn main() {\n    println!(\"hi\");\n}");
+    let table = &doc["content"][8];
+    assert_eq!(table["content"][0]["content"][0]["type"], "tableHeader");
+    assert_eq!(table["content"][0]["content"][1]["content"][0]["attrs"]["textAlign"], "center");
+    assert_eq!(text(&table["content"][1]["content"][2]), "c | d");
+    let notes = find(doc, "footnote");
+    assert_eq!(notes.len(), 2);
+    assert_eq!(notes[0]["attrs"]["label"], "n1");
+    assert_eq!(text(&notes[0]["attrs"]["content"][0]), "The first note.");
+    assert_eq!(text(&notes[1]["attrs"]["content"][0]), "Second note, on two lines.");
+    let img = find(doc, "image")[0];
+    assert!(img["attrs"]["src"].as_str().unwrap().starts_with("data:image/png;base64,"), "a picture next to the file is loaded");
+    assert_eq!(img["attrs"]["file"], "pic.png");
+    assert_eq!(img["attrs"]["alt"], "Logo");
+    assert_eq!(img["attrs"]["title"], "The logo");
+    let auto = doc["content"][12]["content"].as_array().unwrap().iter().find(|n| n["text"] == "https://example.com/x").unwrap();
+    assert_eq!(auto["marks"][0]["attrs"]["href"], "https://example.com/x");
+}
+
+#[test]
+fn an_unchanged_file_is_saved_byte_for_byte() {
+    unchanged(&sample());
+    unchanged(&sample().replace('\n', "\r\n"));
+    unchanged(&format!("\u{feff}{}", sample()));
+    unchanged("");
+    unchanged("Just text without a final line ending");
+    unchanged("# Title\n\n\n\nFar apart.\n\n\n");
+    unchanged("* a\n* b\n\n<!-- -->\n\n* c\n");
+    unchanged("  Indented start\n");
+    unchanged(&std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../README.md")).unwrap());
+    unchanged("- [ ] \n-\n\n1.\n\n> - a\n>   b\n\n\tTabbed code\n\nSetext\n---\n\n[^missing] ref\n");
+}
+
+#[test]
+fn an_edit_rewrites_only_the_block_that_changed() {
+    let src = sample();
+    let mut r = open(&src);
+    // Change the paragraph with the notes; everything else must keep its text.
+    let content = r["doc"]["content"].as_array_mut().unwrap();
+    let p = content.iter_mut().find(|b| text(b).starts_with("Text with a note")).unwrap();
+    p["content"][0]["text"] = json!("Changed text with a note");
+    let out = save(&r);
+    assert!(out.contains("Changed text with a note[^n1] and another[^2]."), "{out}");
+    for kept in [
+        "---\ntitle: Sample\ntags: [a, b]\n---\n\nProject Title\n=============\n\n",
+        "Some *emphasis*, __strong__, ~~gone~~, `code`, and a [link][docs].\nA soft line break joins lines,  \nbut this one is hard.",
+        "+ plus bullet\n+ another, with <u>underline</u> and H<sub>2</sub>O\n    + nested **bold _both_**",
+        "1) first\n2) second\n\n3) loose third",
+        "> A quote\n> over two lines.\n>\n> > Nested quote.",
+        "~~~\ntilde fence\n~~~",
+        "| c    | b      | c \\| d |".trim_start_matches("| c    | b      "),
+        "<details>\n<summary>More</summary>",
+        "[^n1]: The first note.",
+        "[^2]: Second note,\n    on two lines.",
+        "[docs]: https://example.com/docs \"Docs\"",
+    ] {
+        assert!(out.contains(kept), "lost {kept:?} in:\n{out}");
+    }
+    // And it reads back as the edited document.
+    let back = open(&out);
+    assert_eq!(text(&back["doc"]), text(&r["doc"]));
+}
+
+#[test]
+fn a_new_document_is_written_in_plain_markdown() {
+    let t = |s: &str| json!({"type": "text", "text": s});
+    let m = |s: &str, marks: Value| json!({"type": "text", "text": s, "marks": marks});
+    let p = |c: Value| json!({"type": "paragraph", "content": c});
+    let doc = json!({"type": "doc", "content": [
+        {"type": "heading", "attrs": {"level": 2}, "content": [t("Heading")]},
+        p(json!([t("Plain "), m("bold", json!([{"type": "bold"}])), t(" "), m("bold italic ", json!([{"type": "bold"}, {"type": "italic"}])), t("and "), m("code", json!([{"type": "code"}])), t(" "), m("site", json!([{"type": "link", "attrs": {"href": "https://a.b/c d"}}]))])),
+        p(json!([t("Stars * and _under_scores_ and [brackets] and <tags> and back\\slash and 1. and &amp; and ~tilde")])),
+        p(json!([t("# not a heading")])),
+        p(json!([t("- not a list")])),
+        p(json!([t("12. not numbered")])),
+        p(json!([m("under", json!([{"type": "underline"}])), t(" H"), m("2", json!([{"type": "subscript"}])), t("O x"), m("2", json!([{"type": "superscript"}]))])),
+        {"type": "bulletList", "content": [
+            {"type": "listItem", "content": [p(json!([t("one")])), {"type": "orderedList", "attrs": {"start": 3}, "content": [
+                {"type": "listItem", "content": [p(json!([t("three")]))]},
+                {"type": "listItem", "content": [p(json!([t("four")]))]},
+            ]}]},
+            {"type": "listItem", "content": [p(json!([t("two")]))]},
+        ]},
+        {"type": "taskList", "content": [
+            {"type": "taskItem", "attrs": {"checked": true}, "content": [p(json!([t("done")]))]},
+            {"type": "taskItem", "attrs": {"checked": false}, "content": [p(json!([t("todo")]))]},
+        ]},
+        {"type": "blockquote", "content": [p(json!([t("quoted")])), p(json!([t("again")]))]},
+        {"type": "codeBlock", "attrs": {"language": "js"}, "content": [t("let a = `x`;\n```\nnested fence")]},
+        {"type": "table", "content": [
+            {"type": "tableRow", "content": [
+                {"type": "tableHeader", "content": [p(json!([t("H1")]))]},
+                {"type": "tableHeader", "content": [{"type": "paragraph", "attrs": {"textAlign": "right"}, "content": [t("H2")]}]},
+            ]},
+            {"type": "tableRow", "content": [
+                {"type": "tableCell", "content": [p(json!([t("a|b")]))]},
+                {"type": "tableCell", "content": [p(json!([t("line"), {"type": "hardBreak"}, t("two")]))]},
+            ]},
+        ]},
+        {"type": "horizontalRule"},
+        p(json!([t("Note here"), {"type": "footnote", "attrs": {"kind": "footnote", "content": [p(json!([t("The note.")]))]}}, t(".")])),
+        {"type": "pageBreak"},
+        p(json!([t("End"), {"type": "hardBreak"}, t("next line")])),
+    ]});
+    let (md, back) = fresh(&doc);
+    // Same text and structure.
+    assert_eq!(text(&back), text(&doc), "{md}");
+    let types = |d: &Value| d["content"].as_array().unwrap().iter().map(|b| b["type"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let mut want = types(&doc);
+    want.retain(|t| t != "pageBreak");
+    assert_eq!(types(&back), want, "{md}");
+    // Formatting comes back.
+    let p1 = &back["content"][1]["content"];
+    let find_t = |arr: &Value, s: &str| arr.as_array().unwrap().iter().find(|n| n["text"] == s).cloned().unwrap_or(Value::Null);
+    assert_eq!(find_t(p1, "bold")["marks"], json!([{"type": "bold"}]), "{md}");
+    let mut bi: Vec<String> = find_t(p1, "bold italic")["marks"].as_array().unwrap().iter().map(|m| m["type"].as_str().unwrap().to_string()).collect();
+    bi.sort();
+    assert_eq!(bi, ["bold", "italic"], "{md}");
+    assert_eq!(find_t(p1, "code")["marks"], json!([{"type": "code"}]), "{md}");
+    assert_eq!(find_t(p1, "site")["marks"][0]["attrs"]["href"], "https://a.b/c d", "{md}");
+    let p7 = &back["content"][6]["content"];
+    assert_eq!(find_t(p7, "under")["marks"], json!([{"type": "underline"}]), "{md}");
+    assert!(md.contains("## Heading\n"), "{md}");
+    // A list starting at 3 can't break into a line of text: a blank line comes first.
+    assert!(md.contains("- one\n\n  3. three\n  4. four\n- two"), "{md}");
+    // Right after another bullet list, a checklist takes the other bullet, or the two would be one list.
+    assert!(md.contains("* [x] done\n* [ ] todo"), "{md}");
+    assert!(md.contains("> quoted\n>\n> again"), "{md}");
+    assert!(md.contains("````js\nlet a = `x`;\n```\nnested fence\n````"), "{md}");
+    assert!(md.contains("| H1 | H2 |\n| --- | ---: |\n| a\\|b | line<br>two |"), "{md}");
+    assert!(md.contains("Note here[^1].") && md.contains("[^1]: The note."), "{md}");
+    assert!(md.contains("End\\\nnext line"), "{md}");
+    assert_eq!(back["content"][14]["content"].as_array().unwrap().iter().filter(|n| n["type"] == "hardBreak").count(), 1);
+    // Written afresh, it is stable: saving what was read gives the same text.
+    assert_eq!(save(&open(&md)), md);
+}
+
+#[test]
+fn pictures_keep_their_path_and_new_ones_go_in_assets() {
+    let r = open("![Logo](pic.png)\n\n![web](https://example.com/a.png)\n");
+    let imgs = find(&r["doc"], "image");
+    assert!(imgs[0]["attrs"]["src"].as_str().unwrap().starts_with("data:image/png"));
+    assert_eq!(imgs[1]["attrs"]["src"], "https://example.com/a.png");
+    let mut doc = r["doc"].clone();
+    // A pasted picture: a data URL with no file.
+    let png = imgs[0]["attrs"]["src"].clone();
+    doc["content"].as_array_mut().unwrap().push(json!({"type": "paragraph", "content": [{"type": "image", "attrs": {"src": png, "alt": "pasted"}}]}));
+    let w = chaapa_core::json_to_md(&json!({"doc": doc, "md": r["md"]}));
+    assert!(w.text.starts_with("![Logo](pic.png)\n\n![web](https://example.com/a.png)\n\n![pasted](assets/image-"), "{}", w.text);
+    assert_eq!(w.assets.len(), 1);
+    assert!(w.text.contains(&w.assets[0].0));
+    assert_eq!(&w.assets[0].1[..4], b"\x89PNG");
+}
+
+#[test]
+fn notes_keep_their_labels_and_new_ones_are_numbered() {
+    let src = "A[^x] and B[^1].\n\n[^x]: Ex.\n[^1]: One.\n";
+    let r = open(src);
+    let mut doc = r["doc"].clone();
+    // Add a new note and change the text of x.
+    let para = &mut doc["content"][0]["content"];
+    para.as_array_mut().unwrap().push(json!({"type": "footnote", "attrs": {"kind": "footnote", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "New."}]}]}}));
+    para[1]["attrs"]["content"][0]["content"][0]["text"] = json!("Ex changed.");
+    let out = chaapa_core::json_to_md(&json!({"doc": doc, "md": r["md"]})).text;
+    assert!(out.starts_with("A[^x] and B[^1].[^2]\n"), "{out}");
+    assert!(out.contains("[^x]: Ex changed.") && out.contains("[^1]: One.") && out.contains("[^2]: New."), "{out}");
+}
+
+#[test]
+fn unknown_html_and_link_definitions_are_kept() {
+    unchanged("Press <kbd>Ctrl</kbd>.\n\n<div align=\"center\">\n  <img src=\"x.png\">\n</div>\n\nSee [the docs].\n\n[the docs]: https://x.y\n");
+    let r = open("Press <kbd>Ctrl</kbd>.\n\nSee [the docs].\n\n[the docs]: https://x.y\n");
+    let kbd = r["doc"]["content"][0]["content"].as_array().unwrap().iter().find(|n| n["text"] == "<kbd>").unwrap().clone();
+    assert_eq!(kbd["marks"], json!([{"type": "rawHtml"}]));
+    // Edit the first paragraph: the reference link and its definition keep working.
+    let mut doc = r["doc"].clone();
+    doc["content"][0]["content"][0]["text"] = json!("Hit ");
+    let out = chaapa_core::json_to_md(&json!({"doc": doc, "md": r["md"]})).text;
+    assert_eq!(out, "Hit <kbd>Ctrl</kbd>.\n\nSee [the docs].\n\n[the docs]: https://x.y\n");
+}
+
+#[test]
+fn what_markdown_cannot_keep_is_named() {
+    let doc = json!({"type": "doc", "attrs": {"headers": {"default": {"type": "doc"}}}, "content": [
+        {"type": "paragraph", "attrs": {"textAlign": "center"}, "content": [{"type": "text", "text": "x", "marks": [{"type": "textStyle", "attrs": {"color": "#ff0000", "fontFamily": "Arial"}}]}]},
+        {"type": "pageBreak"},
+    ]});
+    let l = chaapa_core::md_losses(&doc);
+    for w in ["alignment", "font colours", "fonts", "headers and footers", "page and section breaks"] {
+        assert!(l.contains(&w), "{l:?}");
+    }
+    assert!(chaapa_core::md_losses(&open(&sample())["doc"]).is_empty());
+}
+
+/// Deleting any one block and saving gives a file that reads back as the rest of the
+/// document: the kept blocks' text and the space between them stay sound.
+fn delete_each_block(src: &str) {
+    let r = open(src);
+    let blocks = r["doc"]["content"].as_array().unwrap().clone();
+    for k in 0..blocks.len() {
+        let mut doc = r["doc"].clone();
+        doc["content"].as_array_mut().unwrap().remove(k);
+        let out = chaapa_core::json_to_md(&json!({"doc": doc, "md": r["md"]})).text;
+        let back = open(&out)["doc"].clone();
+        let mut want: Vec<String> = doc["content"].as_array().unwrap().iter().map(text).collect();
+        let mut got: Vec<String> = back["content"].as_array().unwrap().iter().map(text).collect();
+        want.retain(|t| !t.is_empty());
+        got.retain(|t| !t.is_empty());
+        assert_eq!(got, want, "after deleting block {k}:\n{out}");
+    }
+}
+
+#[test]
+fn deleting_any_block_keeps_the_others() {
+    delete_each_block(&sample());
+    delete_each_block(&std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../README.md")).unwrap());
+}

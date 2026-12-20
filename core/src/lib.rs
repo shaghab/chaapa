@@ -2,6 +2,7 @@
 //! document model. The model is ProseMirror/TipTap JSON, so the UI can load it
 //! directly and hand it back unchanged for saving.
 
+mod md;
 mod read;
 mod write;
 
@@ -62,4 +63,26 @@ pub fn json_to_docx(payload: &Value) -> Result<Vec<u8>, String> {
     let doc = payload.get("doc").ok_or("missing doc")?;
     let page = payload.get("page").map(PageSetup::from_json).unwrap_or_default();
     write::write_docx(doc, &page, payload["view"] == "pageless")
+}
+
+/// Read a Markdown file. Pictures with a relative path are looked for in `base`.
+/// Returns `{ "doc", "page", "view": "pageless", "md" }`; `md` goes back to `json_to_md` on saving.
+pub fn md_to_json(text: &str, base: Option<&std::path::Path>) -> Value {
+    let mut r = md::read_md(text, base);
+    r["page"] = PageSetup::default().to_json();
+    r["view"] = json!("pageless");
+    r
+}
+
+pub use md::Written;
+
+/// Write Markdown from `{ "doc", "md" }` (`md` as `md_to_json` gave it, or none for a new file).
+/// Pictures with no file of their own come back as `assets`, to save next to the file.
+pub fn json_to_md(payload: &Value) -> Written {
+    md::write_md(payload.get("doc").unwrap_or(&Value::Null), payload.get("md").unwrap_or(&Value::Null))
+}
+
+/// What Markdown can't keep of a document, for a warning before saving as Markdown.
+pub fn md_losses(doc: &Value) -> Vec<&'static str> {
+    md::losses(doc)
 }

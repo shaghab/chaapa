@@ -5,7 +5,7 @@ import { resolve } from 'node:path'
 
 /**
  * Lets the UI run in a normal browser during development (`npm run dev`) by
- * passing .docx conversion to the Rust CLI. Not used by the desktop app.
+ * passing .docx and Markdown conversion to the Rust CLI. Not used by the desktop app.
  */
 function devConverter(): Plugin {
   const exe = ['release', 'debug']
@@ -28,13 +28,20 @@ function devConverter(): Plugin {
     apply: 'serve',
     configureServer(server) {
       server.middlewares.use(async (req, res, next) => {
-        const route = req.url === '/__dev/import' ? 'import' : req.url === '/__dev/export' ? 'export' : null
+        const [path, query = ''] = (req.url ?? '').split('?')
+        const md = new URLSearchParams(query).has('md') ? ['--md'] : []
+        const args: Record<string, string[]> = {
+          '/__dev/import': ['import', '-', ...md],
+          '/__dev/export': ['export', '-', '-', ...md],
+          '/__dev/md-losses': ['md-losses', '-'],
+        }
+        const route = args[path]
         if (!route || req.method !== 'POST') return next()
         const chunks: Buffer[] = []
         for await (const c of req) chunks.push(c as Buffer)
         try {
-          const out = await run(route === 'import' ? ['import', '-'] : ['export', '-', '-'], Buffer.concat(chunks))
-          res.setHeader('content-type', route === 'import' ? 'application/json' : 'application/octet-stream')
+          const out = await run(route, Buffer.concat(chunks))
+          res.setHeader('content-type', route[0] === 'export' ? (md.length ? 'text/markdown' : 'application/octet-stream') : 'application/json')
           res.end(out)
         } catch (e) {
           res.statusCode = 500
