@@ -348,6 +348,13 @@ fn build_sections(content: Vec<Value>, mut sects: Vec<Sect>, last: Sect, hf: &Ha
     (out, pending.unwrap_or_default())
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum BlockKind {
+    Plain,
+    Code,
+    Quote,
+}
+
 pub struct Imported {
     pub doc: Value,
     pub page: PageSetup,
@@ -475,7 +482,8 @@ pub fn read_docx(bytes: &[u8]) -> Result<Imported, String> {
             }
         }
     }
-    let (mut content, mut attrs) = build_sections(content, sects, last, &hf);
+    let (content, mut attrs) = build_sections(content, sects, last, &hf);
+    let mut content = regroup(content);
     if content.is_empty() {
         content.push(json!({"type": "paragraph"}));
     }
@@ -765,6 +773,20 @@ impl Ctx {
         out
     }
 
+    /// The name of a style, lower case (its id when it has none).
+    fn style_name(&self, id: &str) -> String {
+        self.styles.get(id).map(|s| s.name.to_ascii_lowercase()).unwrap_or_else(|| id.to_ascii_lowercase())
+    }
+
+    /// A paragraph style that is a code block (Pandoc's Source Code) or a quote.
+    fn block_kind(&self, ppr: &ParaProps) -> BlockKind {
+        match ppr.style.as_deref().map(|id| self.style_name(id)).as_deref() {
+            Some("source code" | "sourcecode" | "html preformatted") => BlockKind::Code,
+            Some("quote" | "block text" | "blocktext" | "intense quote") => BlockKind::Quote,
+            _ => BlockKind::Plain,
+        }
+    }
+
     fn heading_level(&self, ppr: &ParaProps) -> Option<u32> {
         let id = ppr.style.as_ref()?;
         let n = self.styles.get(id).map(|s| s.name.to_ascii_lowercase()).unwrap_or_else(|| id.to_ascii_lowercase());
@@ -890,6 +912,7 @@ impl Ctx {
             Some(l) if !list_num => heading_look(l),
             _ => NORMAL_LOOK,
         };
+        let kind = self.block_kind(&ppr);
         let mut st = InlineState::default();
         self.inlines(p, &base, None, look, &mut st);
         let content = merge_text(st.nodes);
@@ -947,7 +970,15 @@ impl Ctx {
                 if !content.is_empty() {
                     node.insert("content".into(), Value::Array(content));
                 }
-                let node = Value::Object(node);
+                let mut node = Value::Object(node);
+                if list.is_none() && node["type"] == "paragraph" {
+                    match kind {
+                        BlockKind::Code => node = code_block(&node),
+                        // Grouped into a quote with the paragraphs next to it (see `regroup`).
+                        BlockKind::Quote => node["_quote"] = json!(true),
+                        BlockKind::Plain => {}
+                    }
+                }
                 match list.take() {
                     Some((level, l, inst)) => out.push(Item::ListItem { level, ordered: l.ordered, start: l.start, inst, para: node }),
                     None => out.push(Item::Block(node)),
@@ -1028,6 +1059,12 @@ impl Ctx {
             props.merge(&self.parse_rpr(x));
         }
         let mut marks = marks_for(&props, link, look);
+        // Pandoc's Verbatim Char style is inline code: its font goes with it.
+        let code = rpr.as_ref().and_then(|x| val(x, "rStyle")).is_some_and(|id| matches!(self.style_name(id).as_str(), "verbatim char" | "verbatimchar" | "html code"));
+        if code {
+            marks.retain(|m| !matches!(m["type"].as_str(), Some("textStyle" | "highlight")));
+            marks.push(json!({"type": "code"}));
+        }
         for id in self.open_comments.borrow().iter() {
             marks.push(json!({"type": "comment", "attrs": {"id": id}}));
         }
@@ -1588,6 +1625,97 @@ fn marks_for(p: &RunProps, link: Option<&str>, look: Look) -> Vec<Value> {
     m
 }
 
+/// A Source Code paragraph's text as a code block; its line breaks are new lines.
+fn code_block(p: &Value) -> Value {
+    let text: String = p["content"]
+        .as_array()
+        .map(|c| c.iter().map(|n| if n["type"] == "hardBreak" { "\n" } else { n["text"].as_str().unwrap_or("") }).collect())
+        .unwrap_or_default();
+    if text.is_empty() {
+        json!({"type": "codeBlock"})
+    } else {
+        json!({"type": "codeBlock", "content": [{"type": "text", "text": text}]})
+    }
+}
+
+/// Joins what Word keeps as separate paragraphs: the lines of a code block, and the
+/// paragraphs of a quote. Goes into every block and note.
+fn regroup(blocks: Vec<Value>) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::with_capacity(blocks.len());
+    let mut in_quote = false;
+    for mut b in blocks {
+        if let Some(c) = b.get_mut("content").and_then(Value::as_array_mut) {
+            let kids = std::mem::take(c);
+            *c = regroup(kids);
+        }
+        if let Some(c) = b.get_mut("attrs").and_then(|a| a.get_mut("content")).and_then(Value::as_array_mut) {
+            let kids = std::mem::take(c);
+            *c = regroup(kids);
+        }
+        if b.get("_quote").is_some() {
+            if let Some(o) = b.as_object_mut() {
+                o.remove("_quote");
+            }
+            match out.last_mut() {
+                Some(q) if in_quote => q["content"].as_array_mut().unwrap().push(b),
+                _ => out.push(json!({"type": "blockquote", "content": [b]})),
+            }
+            in_quote = true;
+            continue;
+        }
+        in_quote = false;
+        if b["type"] == "codeBlock" {
+            if let Some(prev) = out.last_mut().filter(|l| l["type"] == "codeBlock") {
+                let joined = format!("{}\n{}", plain(prev), plain(&b));
+                *prev = json!({"type": "codeBlock", "content": [{"type": "text", "text": joined}]});
+                continue;
+            }
+        }
+        out.push(b);
+    }
+    out
+}
+
+fn plain(code: &Value) -> String {
+    code["content"].as_array().map(|c| c.iter().filter_map(|t| t["text"].as_str()).collect()).unwrap_or_default()
+}
+
+/// A bullet list whose every item starts with a box (as Chaapa writes a checklist) is a checklist.
+fn checklist(list: Value) -> Value {
+    let boxed = |li: &Value| {
+        let t = li["content"][0]["content"][0]["text"].as_str().unwrap_or("");
+        ["\u{2610} ", "\u{2612} ", "\u{2611} "].iter().find(|b| t.starts_with(*b)).map(|b| b.len())
+    };
+    let items = list["content"].as_array().cloned().unwrap_or_default();
+    if items.is_empty() || !items.iter().all(|li| boxed(li).is_some()) {
+        return list;
+    }
+    let items: Vec<Value> = items
+        .into_iter()
+        .map(|mut li| {
+            let cut = boxed(&li).unwrap();
+            let t = li["content"][0]["content"][0]["text"].as_str().unwrap_or("").to_string();
+            let checked = !t.starts_with('\u{2610}');
+            let rest = &t[cut..];
+            let inl = li["content"][0]["content"].as_array_mut().unwrap();
+            if rest.is_empty() {
+                inl.remove(0);
+            } else {
+                inl[0]["text"] = json!(rest);
+            }
+            if inl.is_empty() {
+                if let Some(o) = li["content"][0].as_object_mut() {
+                    o.remove("content");
+                }
+            }
+            li["type"] = json!("taskItem");
+            li["attrs"] = json!({"checked": checked});
+            li
+        })
+        .collect();
+    json!({"type": "taskList", "content": items})
+}
+
 /// Merge adjacent text nodes that carry identical marks.
 fn merge_text(nodes: Vec<Value>) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::with_capacity(nodes.len());
@@ -1686,6 +1814,6 @@ fn build_list(items: &[Li], i: &mut usize, level: u32) -> Value {
     if ordered {
         json!({"type": "orderedList", "attrs": {"start": start}, "content": lis})
     } else {
-        json!({"type": "bulletList", "content": lis})
+        checklist(json!({"type": "bulletList", "content": lis}))
     }
 }

@@ -1,3 +1,4 @@
+import { TaskList, TaskItem } from '@tiptap/extension-list'
 import './style.css'
 import { Editor } from '@tiptap/core'
 import { EditorState, Selection, TextSelection } from '@tiptap/pm/state'
@@ -18,7 +19,7 @@ import {
   type SearchState, type PageProps, type SectionStart,
 } from './extensions'
 import {
-  WordDocument, Field, Footnote, CommentMark, Insertion, Deletion, TrackChanges, TextBox, WordImage, Endnotes, LineMetrics,
+  WordDocument, Field, Footnote, HtmlBlock, RawHtml, CommentMark, Insertion, Deletion, TrackChanges, TextBox, WordImage, Endnotes, LineMetrics,
   review, resolveChanges, collectChanges, lineFactor, clearLineFactors, refreshFields,
 } from './features'
 import { setupFloats } from './floats'
@@ -64,9 +65,6 @@ const zoomBox = $('#zoom-box')
 const contentExtensions = (): AnyExtension[] => [
   StarterKit.configure({
     document: false,
-    code: false,
-    codeBlock: false,
-    blockquote: false,
     heading: { levels: [1, 2, 3, 4, 5, 6] },
     link: { openOnClick: false, autolink: true, defaultProtocol: 'https' },
   }),
@@ -79,6 +77,10 @@ const contentExtensions = (): AnyExtension[] => [
   TextAlign.configure({ types: ['heading', 'paragraph'], alignments: ['left', 'center', 'right', 'justify'] }),
   Subscript,
   Superscript,
+  TaskList,
+  TaskItem.configure({ nested: true }),
+  HtmlBlock,
+  RawHtml,
   WordImage.configure({
     inline: true,
     allowBase64: true,
@@ -787,6 +789,10 @@ const commands: Record<string, () => unknown> = {
   fontColor: () => ed().chain().focus().setColor(app.fontColor).run(),
   highlight: () => ed().chain().focus().toggleHighlight({ color: app.highlight }).run(),
   bulletList: () => ed().chain().focus().toggleBulletList().run(),
+  taskList: () => ed().chain().focus().toggleTaskList().run(),
+  blockquote: () => ed().chain().focus().toggleBlockquote().run(),
+  codeBlock: () => ed().chain().focus().toggleCodeBlock().run(),
+  code: () => ed().chain().focus().toggleCode().run(),
   orderedList: () => ed().chain().focus().toggleOrderedList().run(),
   indent: () => ed().chain().focus().indent().run(),
   outdent: () => ed().chain().focus().outdent().run(),
@@ -1600,6 +1606,7 @@ window.addEventListener(
       '-': 'zoomOut',
       g: () => {},
       u: 'underline',
+      '`': 'code',
     }
     const action = map[k] ?? map[e.key]
     if (action !== undefined) return run(e, action)

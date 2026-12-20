@@ -496,3 +496,35 @@ export const LineMetrics = Extension.create({
     ]
   },
 })
+
+// ------------------------------------------------------------------ raw HTML (from Markdown)
+
+/** An HTML block of a Markdown file: shown as its source and saved back unchanged. */
+export const HtmlBlock = Node.create({
+  name: 'htmlBlock',
+  group: 'block',
+  atom: true,
+  selectable: true,
+  addAttributes() {
+    return { html: { default: '' } }
+  },
+  parseHTML() {
+    return [{ tag: 'div[data-html-block]', getAttrs: (el) => ({ html: (el as HTMLElement).textContent ?? '' }) }]
+  },
+  renderHTML({ node }) {
+    return ['div', { 'data-html-block': '', class: 'html-block', title: 'HTML' }, node.attrs.html]
+  },
+})
+
+/** HTML inside a Markdown paragraph that has no other form here: kept as it was typed. */
+export const RawHtml = Mark.create({
+  name: 'rawHtml',
+  excludes: '_',
+  code: true,
+  parseHTML() {
+    return [{ tag: 'span[data-raw-html]' }]
+  },
+  renderHTML() {
+    return ['span', { 'data-raw-html': '', class: 'raw-html' }, 0]
+  },
+})

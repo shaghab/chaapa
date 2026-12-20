@@ -27,6 +27,19 @@ export const lineStyle = (v: string) => (v.endsWith('pt') ? `line-height:${v}` :
 const numAttr = (v: string | null) => (v == null || v === '' ? null : Number(v))
 
 /** Line spacing, space before/after and left indent for paragraphs and headings. */
+/** The kind of list item the cursor is in, the innermost one: a bullet or number, or a checklist item. */
+function listItemType(editor: { state: EditorState }): 'listItem' | 'taskItem' | null {
+  const { $from } = editor.state.selection
+  for (let d = $from.depth; d > 0; d--) {
+    const n = $from.node(d).type.name
+    if (n === 'listItem' || n === 'taskItem') return n
+  }
+  return null
+}
+
+/** Containers whose blocks are laid out (and broken across pages) one by one. */
+const OPENED = new Set(['bulletList', 'orderedList', 'listItem', 'taskList', 'taskItem', 'blockquote'])
+
 export const ParagraphFormat = Extension.create({
   name: 'paragraphFormat',
 
@@ -84,13 +97,15 @@ export const ParagraphFormat = Extension.create({
       indent:
         () =>
         ({ editor, chain }) => {
-          if (editor.isActive('listItem')) return chain().sinkListItem('listItem').run()
+          const item = listItemType(editor)
+          if (item) return chain().sinkListItem(item).run()
           return chain().command(update((a) => ({ indent: Math.min(8, (a.indent || 0) + 1) }))).run()
         },
       outdent:
         () =>
         ({ editor, chain }) => {
-          if (editor.isActive('listItem')) return chain().liftListItem('listItem').run()
+          const item = listItemType(editor)
+          if (item) return chain().liftListItem(item).run()
           return chain().command(update((a) => (a.indent ? { indent: a.indent - 1 } : null))).run()
         },
     }
@@ -100,7 +115,8 @@ export const ParagraphFormat = Extension.create({
     return {
       Tab: ({ editor }) => {
         if (editor.isActive('table')) return false // move between cells
-        if (editor.isActive('listItem')) return editor.commands.sinkListItem('listItem') || true
+        const item = listItemType(editor)
+        if (item) return editor.commands.sinkListItem(item) || true
         return editor.commands.command(({ tr }) => {
           tr.insertText('\t')
           return true
@@ -651,7 +667,7 @@ function layout(view: EditorView, lastPage: PageProps, zoom: number, notes: Note
   const units: Unit[] = []
   const add = (node: PMNode, pos: number) => {
     const name = node.type.name
-    if (name === 'bulletList' || name === 'orderedList' || name === 'listItem') {
+    if (OPENED.has(name)) {
       node.forEach((child, off) => add(child, pos + 1 + off))
       return
     }
@@ -1134,7 +1150,7 @@ function blockPieces(view: EditorView, parent: PMNode, parentPos: number) {
   const out: { pos: number; end: number; el: HTMLElement; text: boolean; brk: boolean }[] = []
   const add = (node: PMNode, pos: number) => {
     const name = node.type.name
-    if (name === 'bulletList' || name === 'orderedList' || name === 'listItem') {
+    if (OPENED.has(name)) {
       node.forEach((child, o) => add(child, pos + 1 + o))
       return
     }
