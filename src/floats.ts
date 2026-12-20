@@ -92,11 +92,15 @@ export function setupFloats(ctx: FloatContext) {
       }
       // Only a paragraph (a list's or quote's last one included) can hold it: after a table,
       // a section break or the like, the box goes by its own place, as it is saved.
-      const last = (b: HTMLElement | null): HTMLElement | null =>
-        !b ? null
-        : /^(P|H[1-6])$/.test(b.tagName) ? b
-        : /^(UL|OL|BLOCKQUOTE)$/.test(b.tagName) ? (Array.from(b.querySelectorAll<HTMLElement>('p, h1, h2, h3, h4, h5, h6')).pop() ?? null)
-        : null
+      // Into a list, item or quote by its last block only: one ending in a table has none.
+      const last = (b: HTMLElement | null): HTMLElement | null => {
+        if (!b) return null
+        if (/^(P|H[1-6])$/.test(b.tagName)) return b
+        if (!/^(UL|OL|LI|BLOCKQUOTE)$/.test(b.tagName)) return null
+        let c = b.lastElementChild as HTMLElement | null
+        while (c && c.classList.contains('page-spacer')) c = c.previousElementSibling as HTMLElement | null
+        return last(c)
+      }
       para = last(prev) ?? first
     }
     if (!para) return null
