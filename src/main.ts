@@ -364,10 +364,9 @@ async function saveDocument(saveAs: boolean): Promise<boolean> {
       app.md = saved.reread.md
       // Turned into Markdown: show what the file now holds, unless it was edited while saving
       // (those edits are kept, unsaved, and go into the file on the next save).
-      if (toMarkdown) {
-        if (!edited) loadDocument(saved.reread.doc)
-        setView(true)
-      }
+      if (toMarkdown && !edited) loadDocument(saved.reread.doc)
+      else followRenamedPictures(saved.reread.renamed ?? {})
+      if (toMarkdown) setView(true)
     }
     if (saved.format !== app.format) {
       app.format = saved.format
@@ -384,6 +383,27 @@ async function saveDocument(saveAs: boolean): Promise<boolean> {
   } finally {
     showBusy(false)
   }
+}
+
+/** Saved into another folder, some pictures were saved under a new name: the document uses it
+ *  from now on (not an edit, and not undoable). */
+function followRenamedPictures(renamed: Record<string, string>) {
+  if (!Object.keys(renamed).length) return
+  const tr = editor.state.tr
+  // Pictures in a note are in its content attribute.
+  const inJson = (v: any): any =>
+    Array.isArray(v) ? v.map(inJson)
+    : v && typeof v === 'object'
+      ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, k === 'attrs' && v.type === 'image' && renamed[(x as any)?.file] !== undefined ? { ...(x as any), file: renamed[(x as any).file] || null } : inJson(x)]))
+      : v
+  editor.state.doc.descendants((n, pos) => {
+    if (n.type.name === 'image' && renamed[n.attrs.file] !== undefined) tr.setNodeMarkup(pos, undefined, { ...n.attrs, file: renamed[n.attrs.file] || null })
+    if (n.attrs.content) {
+      const content = inJson(n.attrs.content)
+      if (JSON.stringify(content) !== JSON.stringify(n.attrs.content)) tr.setNodeMarkup(pos, undefined, { ...n.attrs, content })
+    }
+  })
+  if (tr.docChanged) editor.view.dispatch(tr.setMeta('addToHistory', false))
 }
 
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e))
@@ -1756,4 +1776,4 @@ void api.launchFile().then((p) => {
 })
 
 // Exposed for automated UI tests.
-;(window as any).chaapa = { editor, app, loadDocument, applyPage, chrome, review, ed: () => ed(), renderMetafiles, save: () => saveDocument(false), saveAs: () => saveDocument(true), setView, setMarkdownMode }
+;(window as any).chaapa = { editor, app, loadDocument, applyPage, chrome, review, ed: () => ed(), renderMetafiles, save: () => saveDocument(false), saveAs: () => saveDocument(true), setView, setMarkdownMode, followRenamedPictures }

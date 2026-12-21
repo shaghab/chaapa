@@ -154,7 +154,9 @@ async fn save(path: String, payload: Value) -> Result<(String, String, String, V
         }
         write_safely(&target, w.text.as_bytes())?;
         let r = chaapa_core::md_to_json(&w.text, Some(dir));
-        let reread = serde_json::json!({"doc": r["doc"], "md": r["md"]});
+        // Pictures whose address changed: the open document follows them.
+        let renamed: serde_json::Map<String, Value> = w.renamed.into_iter().map(|(a, b)| (a, Value::String(b))).collect();
+        let reread = serde_json::json!({"doc": r["doc"], "md": r["md"], "renamed": renamed});
         return Ok((target.to_string_lossy().into_owned(), display_name(&target), "md".into(), reread));
     }
     write_safely(&target, &chaapa_core::json_to_docx(&payload)?)?;

@@ -285,6 +285,15 @@ fn a_picture_copied_over_a_different_one_takes_a_free_name() {
     assert_eq!(w.text, "![Logo](pic-2.png)\n");
     assert_eq!(w.assets.len(), 1);
     assert_eq!(w.assets[0].0, "pic-2.png");
+    assert_eq!(w.renamed, vec![("pic.png".to_string(), "pic-2.png".to_string())]);
+    // The open document follows the new name (as the app does); saved again there, it keeps it.
+    let mut doc = r["doc"].clone();
+    doc["content"][0]["content"][0]["attrs"]["file"] = json!("pic-2.png");
+    std::fs::write(dir.join("pic-2.png"), &w.assets[0].1).unwrap();
+    let again = chaapa_core::md_to_json(&w.text, Some(&dir));
+    let w2 = chaapa_core::json_to_md(&json!({"doc": doc, "md": again["md"]}), Some(&dir));
+    assert_eq!(w2.text, "![Logo](pic-2.png)\n");
+    assert!(w2.renamed.is_empty());
     // The same picture already there: it is used as it is.
     std::fs::copy(Path::new(FIXTURES).join("pic.png"), dir.join("pic.png")).unwrap();
     let w = chaapa_core::json_to_md(&json!({"doc": r["doc"], "md": r["md"]}), Some(&dir));

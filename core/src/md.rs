@@ -1045,6 +1045,9 @@ fn indent_rest(text: &str, pad: &str) -> String {
 pub struct Written {
     pub text: String,
     pub assets: Vec<(String, Vec<u8>)>,
+    /// Pictures whose address changed (a name taken in the new folder, or a path that left it):
+    /// the address before and after, for the open document to follow.
+    pub renamed: Vec<(String, String)>,
 }
 
 /// A piece of the file written: the original block it keeps (if any), its text, and the block it
@@ -1064,7 +1067,8 @@ pub fn write_md(doc: &Value, md: &Value, dir: Option<&Path>) -> Written {
         (Some(b), Some(d)) => Path::new(b) != d,
         _ => false,
     };
-    let doc = with_assets(doc, &mut assets, if moved { dir } else { None });
+    let mut renamed = Vec::new();
+    let doc = with_assets(doc, &mut assets, &mut renamed, if moved { dir } else { None });
     let w = Writer::new(&style, &doc);
     let finish = |t: String| {
         let t = if crlf { t.replace("\r\n", "\n").replace('\n', "\r\n") } else { t };
@@ -1075,7 +1079,7 @@ pub fn write_md(doc: &Value, md: &Value, dir: Option<&Path>) -> Written {
         }
     };
     if md["fp"].as_str() == Some(&hash(&w.document(&doc))) {
-        return Written { text: finish(src.to_string()), assets };
+        return Written { text: finish(src.to_string()), assets, renamed };
     }
     let originals: Vec<&Value> = md["blocks"].as_array().map(|v| v.iter().collect()).unwrap_or_default();
     let slice = |b: &Value| -> &str {
@@ -1191,7 +1195,7 @@ pub fn write_md(doc: &Value, md: &Value, dir: Option<&Path>) -> Written {
         }
         _ => out.push('\n'),
     }
-    Written { text: finish(out), assets }
+    Written { text: finish(out), assets, renamed }
 }
 
 /// The kind of list a block of text starts: its bullet, or its number's delimiter.
@@ -1271,9 +1275,9 @@ fn free_name(dir: &Path, name: &str, bytes: &[u8], assets: &[(String, Vec<u8>)])
 /// another folder (`moved_to`), pictures from files next to it are saved there too, under the
 /// same path (or a free name beside it, if another picture has it); a path that leaves the
 /// folder can't be, so the picture goes into `assets/` instead.
-fn with_assets(v: &Value, assets: &mut Vec<(String, Vec<u8>)>, moved_to: Option<&Path>) -> Value {
+fn with_assets(v: &Value, assets: &mut Vec<(String, Vec<u8>)>, renamed: &mut Vec<(String, String)>, moved_to: Option<&Path>) -> Value {
     let mut v = v.clone();
-    fn walk(v: &mut Value, assets: &mut Vec<(String, Vec<u8>)>, moved_to: Option<&Path>) {
+    fn walk(v: &mut Value, assets: &mut Vec<(String, Vec<u8>)>, renamed: &mut Vec<(String, String)>, moved_to: Option<&Path>) {
         let file = v["attrs"]["file"].as_str().unwrap_or("").to_string();
         let src = v["attrs"]["src"].as_str().unwrap_or("").to_string();
         if let Some(dir) = moved_to.filter(|_| v["type"] == "image" && !file.is_empty() && is_local(&file) && src.starts_with("data:")) {
@@ -1311,14 +1315,18 @@ fn with_assets(v: &Value, assets: &mut Vec<(String, Vec<u8>)>, moved_to: Option<
                 v["attrs"]["file"] = json!(name);
             }
         }
+        let now = v["attrs"]["file"].as_str().unwrap_or("");
+        if v["type"] == "image" && !file.is_empty() && now != file && !renamed.iter().any(|(a, _)| *a == file) {
+            renamed.push((file, now.to_string()));
+        }
         if let Some(c) = v.get_mut("content").and_then(Value::as_array_mut) {
-            c.iter_mut().for_each(|c| walk(c, assets, moved_to));
+            c.iter_mut().for_each(|c| walk(c, assets, renamed, moved_to));
         }
         if let Some(c) = v.get_mut("attrs").and_then(|a| a.get_mut("content")).and_then(Value::as_array_mut) {
-            c.iter_mut().for_each(|c| walk(c, assets, moved_to));
+            c.iter_mut().for_each(|c| walk(c, assets, renamed, moved_to));
         }
     }
-    walk(&mut v, assets, moved_to);
+    walk(&mut v, assets, renamed, moved_to);
     v
 }
 

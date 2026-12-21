@@ -35,7 +35,8 @@ export interface Saved {
   name: string
   format: Format
   /** Markdown: the file as saved, read again (its document and its `md`). */
-  reread?: { doc: any; md: any }
+  /** For Markdown: the file as saved, read again, and the pictures whose address changed. */
+  reread?: { doc: any; md: any; renamed?: Record<string, string> }
 }
 
 /** Where to save: a path (desktop) or, in a browser, just a name; the format follows its extension. */
