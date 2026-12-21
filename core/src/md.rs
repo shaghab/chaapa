@@ -489,6 +489,8 @@ pub fn read_md(text: &str, base: Option<&Path>) -> Value {
         "style": r.style.to_json(),
         "blocks": blocks,
         "fp": hash(&w.document(&doc)),
+        // The folder its pictures' paths start from: saved elsewhere, they go with it.
+        "base": base.map(|b| b.to_string_lossy().into_owned()),
     });
     json!({"doc": doc, "md": md})
 }
@@ -745,7 +747,9 @@ impl Writer {
                     if has(n, "rawHtml") || has(n, "code") {
                         self.close_for(&mut out, &mut open, &want);
                         self.open_rest(&mut out, &mut open, &want);
-                        out.push_str(&if has(n, "code") { code_span(t) } else { t.to_string() });
+                        let raw = if has(n, "code") { code_span(t) } else { t.to_string() };
+                        // A table splits its row at every unescaped |, even inside code.
+                        out.push_str(&if in_table { raw.replace('|', "\\|") } else { raw });
                     } else {
                         // Spaces go outside the marks: "** bold**" isn't bold.
                         let lead = t.len() - t.trim_start().len();
@@ -962,14 +966,20 @@ pub struct Written {
 /// was written from (if written afresh).
 type Piece<'a> = (Option<usize>, String, Option<&'a Value>);
 
-/// Writes the document as Markdown. `md` is what `read_md` gave when the file was opened (or null).
-pub fn write_md(doc: &Value, md: &Value) -> Written {
+/// Writes the document as Markdown. `md` is what `read_md` gave when the file was opened (or null);
+/// `dir` is the folder the file is saved in, when known.
+pub fn write_md(doc: &Value, md: &Value, dir: Option<&Path>) -> Written {
     let src = md["source"].as_str().unwrap_or("");
     let style = Style::from_json(&md["style"]);
     let crlf = md["crlf"] == true;
     let bom = md["bom"] == true;
     let mut assets = Vec::new();
-    let doc = with_assets(doc, &mut assets);
+    // Saved in another folder than it was read from: its pictures' files go with it.
+    let moved = match (md["base"].as_str(), dir) {
+        (Some(b), Some(d)) => Path::new(b) != d,
+        _ => false,
+    };
+    let doc = with_assets(doc, &mut assets, moved);
     let w = Writer::new(&style, &doc);
     let finish = |t: String| {
         let t = if crlf { t.replace("\r\n", "\n").replace('\n', "\r\n") } else { t };
@@ -1115,44 +1125,76 @@ fn separator(a: &str, b: &str) -> String {
 
 /// Pictures without a file of their own (pasted or inserted) are saved in an
 /// `assets` folder next to the Markdown file, named after their content.
-fn with_assets(v: &Value, assets: &mut Vec<(String, Vec<u8>)>) -> Value {
+/// A picture path that stays inside the file's folder (no web address, root or `..`).
+fn inside_folder(file: &str) -> bool {
+    let p = Path::new(file);
+    !file.contains("://")
+        && !file.starts_with(['/', '\\'])
+        && !p.is_absolute()
+        && p.components().all(|c| matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir))
+}
+
+fn is_local(file: &str) -> bool {
+    !file.contains("://") && !file.starts_with("data:") && !file.starts_with("mailto:")
+}
+
+/// Pictures with no file of their own are given one in `assets/`. When the file is saved in
+/// another folder (`moved`), pictures from files next to it are saved there too, under the same
+/// path; a path that leaves the folder can't be, so the picture goes into `assets/` instead.
+fn with_assets(v: &Value, assets: &mut Vec<(String, Vec<u8>)>, moved: bool) -> Value {
     let mut v = v.clone();
-    fn walk(v: &mut Value, assets: &mut Vec<(String, Vec<u8>)>) {
-        if v["type"] == "image" && v["attrs"]["file"].as_str().is_none_or(str::is_empty) {
-            let src = v["attrs"]["src"].as_str().unwrap_or("").to_string();
-            if let Some(rest) = src.strip_prefix("data:") {
-                if let Some((meta, data)) = rest.split_once(',') {
-                    let ext = match meta.split(';').next().unwrap_or("") {
-                        "image/png" => "png",
-                        "image/jpeg" => "jpg",
-                        "image/gif" => "gif",
-                        "image/bmp" => "bmp",
-                        "image/webp" => "webp",
-                        "image/svg+xml" => "svg",
-                        _ => "png",
-                    };
-                    let bytes = if meta.ends_with(";base64") {
-                        base64::engine::general_purpose::STANDARD.decode(data).unwrap_or_default()
-                    } else {
-                        percent_decode(data).into_bytes()
-                    };
-                    let name = format!("assets/image-{}.{ext}", &hash(&base64::engine::general_purpose::STANDARD.encode(&bytes))[..10]);
+    fn walk(v: &mut Value, assets: &mut Vec<(String, Vec<u8>)>, moved: bool) {
+        let file = v["attrs"]["file"].as_str().unwrap_or("").to_string();
+        let src = v["attrs"]["src"].as_str().unwrap_or("").to_string();
+        if v["type"] == "image" && moved && !file.is_empty() && is_local(&file) && src.starts_with("data:") {
+            if inside_folder(&file) {
+                if let Some((_, bytes)) = decode_data_url(&src) {
+                    let name = file.trim_start_matches("./").to_string();
                     if !assets.iter().any(|(n, _)| *n == name) {
-                        assets.push((name.clone(), bytes));
+                        assets.push((name, bytes));
                     }
-                    v["attrs"]["file"] = json!(name);
                 }
+            } else {
+                v["attrs"]["file"] = Value::Null;
+            }
+        }
+        if v["type"] == "image" && v["attrs"]["file"].as_str().is_none_or(str::is_empty) {
+            if let Some((mime, bytes)) = decode_data_url(&src) {
+                let ext = match mime.as_str() {
+                    "image/jpeg" => "jpg",
+                    "image/gif" => "gif",
+                    "image/bmp" => "bmp",
+                    "image/webp" => "webp",
+                    "image/svg+xml" => "svg",
+                    _ => "png",
+                };
+                let name = format!("assets/image-{}.{ext}", &hash(&base64::engine::general_purpose::STANDARD.encode(&bytes))[..10]);
+                if !assets.iter().any(|(n, _)| *n == name) {
+                    assets.push((name.clone(), bytes));
+                }
+                v["attrs"]["file"] = json!(name);
             }
         }
         if let Some(c) = v.get_mut("content").and_then(Value::as_array_mut) {
-            c.iter_mut().for_each(|c| walk(c, assets));
+            c.iter_mut().for_each(|c| walk(c, assets, moved));
         }
         if let Some(c) = v.get_mut("attrs").and_then(|a| a.get_mut("content")).and_then(Value::as_array_mut) {
-            c.iter_mut().for_each(|c| walk(c, assets));
+            c.iter_mut().for_each(|c| walk(c, assets, moved));
         }
     }
-    walk(&mut v, assets);
+    walk(&mut v, assets, moved);
     v
+}
+
+/// The bytes of a `data:` address.
+fn decode_data_url(src: &str) -> Option<(String, Vec<u8>)> {
+    let (meta, data) = src.strip_prefix("data:")?.split_once(',')?;
+    let bytes = if meta.ends_with(";base64") {
+        base64::engine::general_purpose::STANDARD.decode(data).ok()?
+    } else {
+        percent_decode(data).into_bytes()
+    };
+    Some((meta.split(';').next().unwrap_or("").to_string(), bytes))
 }
 
 /// What a document has that Markdown can't keep (for a warning before saving as Markdown).

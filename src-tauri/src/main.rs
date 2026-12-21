@@ -138,9 +138,10 @@ async fn save(path: String, payload: Value) -> Result<(String, String, String, V
     let target = PathBuf::from(path);
     let md = is_markdown(&target);
     if md {
-        let w = chaapa_core::json_to_md(&payload);
         // New pictures go into an assets folder next to the file; their names come from their content.
+        // Saved in another folder, the file takes its pictures with it.
         let dir = target.parent().unwrap_or(Path::new("."));
+        let w = chaapa_core::json_to_md(&payload, Some(dir));
         for (name, bytes) in &w.assets {
             let p = dir.join(name);
             if p.exists() {

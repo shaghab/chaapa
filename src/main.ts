@@ -358,11 +358,14 @@ async function saveDocument(saveAs: boolean): Promise<boolean> {
     const saved = await api.save(target, { doc, page, view: app.pageless ? 'pageless' : 'print', md: target.format === 'md' && app.format === 'md' ? app.md : null })
     app.path = saved.path ?? app.path
     app.name = saved.name
+    // Edited while it was being saved: the file doesn't have those edits.
+    const edited = app.revision !== revision
     if (saved.format === 'md' && saved.reread) {
       app.md = saved.reread.md
-      // Turned into Markdown: show what the file now holds.
+      // Turned into Markdown: show what the file now holds, unless it was edited while saving
+      // (those edits are kept, unsaved, and go into the file on the next save).
       if (toMarkdown) {
-        loadDocument(saved.reread.doc)
+        if (!edited) loadDocument(saved.reread.doc)
         setView(true)
       }
     }
@@ -372,7 +375,7 @@ async function saveDocument(saveAs: boolean): Promise<boolean> {
       setMarkdownMode(saved.format === 'md')
     }
     // Only mark clean if nothing changed since the snapshot.
-    if (app.revision === revision || toMarkdown) app.dirty = false
+    if (!edited) app.dirty = false
     updateTitle()
     return true
   } catch (e) {

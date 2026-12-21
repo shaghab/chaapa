@@ -12,7 +12,7 @@ fn open(text: &str) -> Value {
 }
 
 fn save(r: &Value) -> String {
-    chaapa_core::json_to_md(&json!({"doc": r["doc"], "md": r["md"]})).text
+    chaapa_core::json_to_md(&json!({"doc": r["doc"], "md": r["md"]}), Some(Path::new(FIXTURES))).text
 }
 
 fn find<'a>(v: &'a Value, ty: &str) -> Vec<&'a Value> {
@@ -44,7 +44,7 @@ fn unchanged(src: &str) {
 
 /// Saved afresh (as a new file would be), then opened again: the same document.
 fn fresh(doc: &Value) -> (String, Value) {
-    let md = chaapa_core::json_to_md(&json!({"doc": doc})).text;
+    let md = chaapa_core::json_to_md(&json!({"doc": doc}), None).text;
     let back = open(&md)["doc"].clone();
     (md, back)
 }
@@ -233,11 +233,46 @@ fn pictures_keep_their_path_and_new_ones_go_in_assets() {
     // A pasted picture: a data URL with no file.
     let png = imgs[0]["attrs"]["src"].clone();
     doc["content"].as_array_mut().unwrap().push(json!({"type": "paragraph", "content": [{"type": "image", "attrs": {"src": png, "alt": "pasted"}}]}));
-    let w = chaapa_core::json_to_md(&json!({"doc": doc, "md": r["md"]}));
+    let w = chaapa_core::json_to_md(&json!({"doc": doc, "md": r["md"]}), Some(Path::new(FIXTURES)));
     assert!(w.text.starts_with("![Logo](pic.png)\n\n![web](https://example.com/a.png)\n\n![pasted](assets/image-"), "{}", w.text);
     assert_eq!(w.assets.len(), 1);
     assert!(w.text.contains(&w.assets[0].0));
     assert_eq!(&w.assets[0].1[..4], b"\x89PNG");
+}
+
+#[test]
+fn a_pipe_in_code_in_a_table_stays_in_its_cell() {
+    let src = "| A | B |\n|---|---|\n| `a\\|b` | <kbd>x\\|y</kbd> |\n";
+    let mut r = open(src);
+    let cells = find(&r["doc"], "tableCell");
+    assert_eq!(text(cells[0]), "a|b");
+    // Change the table so that it is written afresh.
+    r["doc"]["content"][0]["content"][0]["content"][0]["content"][0]["content"][0]["text"] = json!("C");
+    let out = save(&r);
+    assert!(out.starts_with("| C |") && out.contains("`a\\|b`") && out.contains("<kbd>x\\|y</kbd>"), "{out}");
+    let again = open(&out);
+    let cells = find(&again["doc"], "tableCell");
+    assert_eq!(cells.len(), 2, "{out}");
+    assert_eq!(text(cells[0]), "a|b");
+}
+
+#[test]
+fn saved_in_another_folder_its_pictures_go_with_it() {
+    let src = "![Logo](pic.png)\n\n![Up](../fixtures/pic.png)\n\n![web](https://example.com/a.png)\n";
+    let r = open(src);
+    let elsewhere = Path::new(FIXTURES).join("elsewhere");
+    let w = chaapa_core::json_to_md(&json!({"doc": r["doc"], "md": r["md"]}), Some(&elsewhere));
+    // The picture beside the file is saved beside it in its new folder, under the same name.
+    assert_eq!(w.assets[0].0, "pic.png");
+    assert_eq!(&w.assets[0].1[..4], b"\x89PNG");
+    // One from outside the folder can't be: it goes into assets.
+    assert_eq!(w.assets.len(), 2);
+    assert!(w.assets[1].0.starts_with("assets/image-"));
+    assert!(w.text.starts_with("![Logo](pic.png)\n\n![Up](assets/image-"), "{}", w.text);
+    assert!(w.text.ends_with("![web](https://example.com/a.png)\n"), "{}", w.text);
+    // Saved in its own folder, nothing moves.
+    let w = chaapa_core::json_to_md(&json!({"doc": r["doc"], "md": r["md"]}), Some(Path::new(FIXTURES)));
+    assert!(w.assets.is_empty() && w.text == src);
 }
 
 #[test]
@@ -249,7 +284,7 @@ fn notes_keep_their_labels_and_new_ones_are_numbered() {
     let para = &mut doc["content"][0]["content"];
     para.as_array_mut().unwrap().push(json!({"type": "footnote", "attrs": {"kind": "footnote", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "New."}]}]}}));
     para[1]["attrs"]["content"][0]["content"][0]["text"] = json!("Ex changed.");
-    let out = chaapa_core::json_to_md(&json!({"doc": doc, "md": r["md"]})).text;
+    let out = chaapa_core::json_to_md(&json!({"doc": doc, "md": r["md"]}), Some(Path::new(FIXTURES))).text;
     assert!(out.starts_with("A[^x] and B[^1].[^2]\n"), "{out}");
     assert!(out.contains("[^x]: Ex changed.") && out.contains("[^1]: One.") && out.contains("[^2]: New."), "{out}");
 }
@@ -263,7 +298,7 @@ fn unknown_html_and_link_definitions_are_kept() {
     // Edit the first paragraph: the reference link and its definition keep working.
     let mut doc = r["doc"].clone();
     doc["content"][0]["content"][0]["text"] = json!("Hit ");
-    let out = chaapa_core::json_to_md(&json!({"doc": doc, "md": r["md"]})).text;
+    let out = chaapa_core::json_to_md(&json!({"doc": doc, "md": r["md"]}), Some(Path::new(FIXTURES))).text;
     assert_eq!(out, "Hit <kbd>Ctrl</kbd>.\n\nSee [the docs].\n\n[the docs]: https://x.y\n");
 }
 
@@ -288,7 +323,7 @@ fn delete_each_block(src: &str) {
     for k in 0..blocks.len() {
         let mut doc = r["doc"].clone();
         doc["content"].as_array_mut().unwrap().remove(k);
-        let out = chaapa_core::json_to_md(&json!({"doc": doc, "md": r["md"]})).text;
+        let out = chaapa_core::json_to_md(&json!({"doc": doc, "md": r["md"]}), Some(Path::new(FIXTURES))).text;
         let back = open(&out)["doc"].clone();
         let mut want: Vec<String> = doc["content"].as_array().unwrap().iter().map(text).collect();
         let mut got: Vec<String> = back["content"].as_array().unwrap().iter().map(text).collect();
