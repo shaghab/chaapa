@@ -52,8 +52,10 @@ says what will be lost; the document then becomes the Markdown file, and Save
 As `.docx` turns it back.
 
 Not kept by Markdown: reference links in an edited paragraph are written inline
-(their definitions stay), and a footnote written in the middle of a file moves
-to the end once the file changes.
+(their definitions stay), a footnote written in the middle of a file moves
+to the end once the file changes, and a list, quote or code block in a table
+cell becomes lines of text (`•`, `1.`, `☐` kept as text), as a Markdown table
+cell holds only one line.
 
 ### What .docx content is kept
 

@@ -276,6 +276,54 @@ fn saved_in_another_folder_its_pictures_go_with_it() {
 }
 
 #[test]
+fn a_picture_copied_over_a_different_one_takes_a_free_name() {
+    let dir = std::env::temp_dir().join(format!("chaapa-md-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("pic.png"), b"another picture").unwrap();
+    let r = open("![Logo](pic.png)\n");
+    let w = chaapa_core::json_to_md(&json!({"doc": r["doc"], "md": r["md"]}), Some(&dir));
+    assert_eq!(w.text, "![Logo](pic-2.png)\n");
+    assert_eq!(w.assets.len(), 1);
+    assert_eq!(w.assets[0].0, "pic-2.png");
+    // The same picture already there: it is used as it is.
+    std::fs::copy(Path::new(FIXTURES).join("pic.png"), dir.join("pic.png")).unwrap();
+    let w = chaapa_core::json_to_md(&json!({"doc": r["doc"], "md": r["md"]}), Some(&dir));
+    assert_eq!(w.text, "![Logo](pic.png)\n");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn an_edit_to_any_copy_of_a_repeated_note_is_saved() {
+    let src = "One[^a] and two[^a].\n\n[^a]: The note.\n";
+    let mut r = open(src);
+    let notes = find(&r["doc"], "footnote");
+    assert_eq!(notes.len(), 2);
+    // Edit the second reference's copy only.
+    r["doc"]["content"][0]["content"][3]["attrs"]["content"][0]["content"][0]["text"] = json!("Edited note.");
+    assert_eq!(r["doc"]["content"][0]["content"][3]["type"], "footnote");
+    let out = save(&r);
+    assert_eq!(out, "One[^a] and two[^a].\n\n[^a]: Edited note.\n");
+}
+
+#[test]
+fn lists_and_quotes_in_a_table_cell_keep_their_text() {
+    let cell = |content: Value| json!({"type": "tableCell", "content": content});
+    let p = |t: &str| json!({"type": "paragraph", "content": [{"type": "text", "text": t}]});
+    let doc = json!({"type": "doc", "content": [{"type": "table", "content": [
+        {"type": "tableRow", "content": [cell(json!([p("A")])), cell(json!([p("B")]))]},
+        {"type": "tableRow", "content": [
+            cell(json!([p("Intro"), {"type": "bulletList", "content": [
+                {"type": "listItem", "content": [p("one")]},
+                {"type": "listItem", "content": [p("two"), {"type": "orderedList", "attrs": {"start": 3}, "content": [{"type": "listItem", "content": [p("three")]}]}]},
+            ]}])),
+            cell(json!([{"type": "blockquote", "content": [p("quoted")]}, {"type": "taskList", "content": [{"type": "taskItem", "attrs": {"checked": true}, "content": [p("done")]}]}])),
+        ]},
+    ]}]});
+    let (md, _) = fresh(&doc);
+    assert_eq!(md, "| A | B |\n| --- | --- |\n| Intro<br>• one<br>• two<br>3. three | quoted<br>☒ done |\n", "{md}");
+}
+
+#[test]
 fn notes_keep_their_labels_and_new_ones_are_numbered() {
     let src = "A[^x] and B[^1].\n\n[^x]: Ex.\n[^1]: One.\n";
     let r = open(src);

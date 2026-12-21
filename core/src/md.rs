@@ -668,6 +668,51 @@ impl Writer {
         out
     }
 
+    /// The lines of a table cell. A cell holds one line of text in Markdown, so lists, quotes and
+    /// code in it become lines of their own; a list item keeps its bullet, number or box as text,
+    /// before its first line (`prefix`).
+    fn cell_lines(&self, blocks: &[Value], prefix: &str, out: &mut Vec<String>) {
+        let n = out.len();
+        let blocks = flat(blocks);
+        let only = blocks.len() == 1;
+        for b in blocks {
+            match b["type"].as_str().unwrap_or("") {
+                "bulletList" | "orderedList" | "taskList" => {
+                    let start = b["attrs"]["start"].as_u64().unwrap_or(1);
+                    for (k, item) in arr(b).iter().enumerate() {
+                        let mark = match b["type"].as_str() {
+                            Some("orderedList") => format!("{}. ", start + k as u64),
+                            Some("taskList") if item["attrs"]["checked"] == true => "☒ ".to_string(),
+                            Some("taskList") => "☐ ".to_string(),
+                            _ => "• ".to_string(),
+                        };
+                        self.cell_lines(arr(item), &mark, out);
+                    }
+                }
+                "blockquote" => self.cell_lines(arr(b), "", out),
+                "codeBlock" => {
+                    let text: String = arr(b).iter().filter_map(|t| t["text"].as_str()).collect();
+                    out.extend(text.lines().map(|l| code_span(l).replace('|', "\\|")));
+                }
+                "horizontalRule" | "htmlBlock" => {}
+                _ => {
+                    let t = self.inlines(arr(b), true);
+                    // An empty paragraph is a cell's only line, or nothing.
+                    if !t.is_empty() || only {
+                        out.push(t);
+                    }
+                }
+            }
+        }
+        if !prefix.is_empty() {
+            if out.len() > n {
+                out[n] = format!("{prefix}{}", out[n]);
+            } else {
+                out.push(prefix.trim_end().to_string());
+            }
+        }
+    }
+
     fn table(&self, b: &Value) -> String {
         let rows: Vec<Vec<(String, Option<String>)>> = arr(b)
             .iter()
@@ -675,7 +720,9 @@ impl Writer {
                 let mut cells = Vec::new();
                 for cell in arr(row) {
                     let paras = arr(cell);
-                    let text = paras.iter().map(|p| self.inlines(arr(p), true)).collect::<Vec<_>>().join("<br>");
+                    let mut lines = Vec::new();
+                    self.cell_lines(paras, "", &mut lines);
+                    let text = lines.join("<br>");
                     let align = paras.first().and_then(|p| p["attrs"]["textAlign"].as_str()).map(str::to_string);
                     cells.push((text, align));
                     for _ in 1..cell["attrs"]["colspan"].as_u64().unwrap_or(1) {
@@ -979,7 +1026,7 @@ pub fn write_md(doc: &Value, md: &Value, dir: Option<&Path>) -> Written {
         (Some(b), Some(d)) => Path::new(b) != d,
         _ => false,
     };
-    let doc = with_assets(doc, &mut assets, moved);
+    let doc = with_assets(doc, &mut assets, if moved { dir } else { None });
     let w = Writer::new(&style, &doc);
     let finish = |t: String| {
         let t = if crlf { t.replace("\r\n", "\n").replace('\n', "\r\n") } else { t };
@@ -1045,17 +1092,25 @@ pub fn write_md(doc: &Value, md: &Value, dir: Option<&Path>) -> Written {
     }
     let mut notes = Vec::new();
     collect_notes(&doc, &mut notes);
-    let mut done = HashSet::new();
+    // A note referred to more than once is in the document once for each reference: if one of
+    // them was edited, that one is what the note now says.
+    let mut order: Vec<String> = Vec::new();
+    let mut bodies: HashMap<String, Vec<String>> = HashMap::new();
     for n in notes {
         let label = w.label(n);
-        if !done.insert(label.clone()) {
-            continue;
+        if !bodies.contains_key(&label) {
+            order.push(label.clone());
         }
-        let body = w.note_body(arr(&n["attrs"]));
+        bodies.entry(label).or_default().push(w.note_body(arr(&n["attrs"])));
+    }
+    for label in order {
         let was = originals.iter().position(|o| o["kind"] == "note" && o["label"].as_str() == Some(label.as_str()));
+        let fp = was.and_then(|j| originals[j]["fp"].as_str());
+        let copies = &bodies[&label];
+        let body = copies.iter().find(|b| Some(hash(b).as_str()) != fp).unwrap_or(&copies[0]);
         let at = was.unwrap_or(usize::MAX);
         match was {
-            Some(j) if originals[j]["fp"].as_str() == Some(&hash(&body)) => tail.push((at, (Some(j), slice(originals[j]).to_string(), None))),
+            Some(j) if fp == Some(&hash(body)) => tail.push((at, (Some(j), slice(originals[j]).to_string(), None))),
             _ => tail.push((at, (None, format!("[^{label}]: {body}"), None))),
         }
     }
@@ -1138,18 +1193,45 @@ fn is_local(file: &str) -> bool {
     !file.contains("://") && !file.starts_with("data:") && !file.starts_with("mailto:")
 }
 
+/// A name for a picture copied into `dir`: its own, unless a different picture has it there
+/// (or is going there), then `name-2.png`, `name-3.png`...
+fn free_name(dir: &Path, name: &str, bytes: &[u8], assets: &[(String, Vec<u8>)]) -> String {
+    let p = Path::new(name);
+    let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let ext = p.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    let folder = name.rsplit_once('/').map(|(f, _)| format!("{f}/")).unwrap_or_default();
+    for k in 1.. {
+        let candidate = if k == 1 { name.to_string() } else { format!("{folder}{stem}-{k}{ext}") };
+        let taken = match assets.iter().find(|(n, _)| *n == candidate) {
+            Some((_, b)) => b != bytes,
+            None => match std::fs::read(dir.join(&candidate)) {
+                Ok(b) => b != bytes,
+                Err(_) => dir.join(&candidate).exists(),
+            },
+        };
+        if !taken {
+            return candidate;
+        }
+    }
+    unreachable!()
+}
+
 /// Pictures with no file of their own are given one in `assets/`. When the file is saved in
-/// another folder (`moved`), pictures from files next to it are saved there too, under the same
-/// path; a path that leaves the folder can't be, so the picture goes into `assets/` instead.
-fn with_assets(v: &Value, assets: &mut Vec<(String, Vec<u8>)>, moved: bool) -> Value {
+/// another folder (`moved_to`), pictures from files next to it are saved there too, under the
+/// same path (or a free name beside it, if another picture has it); a path that leaves the
+/// folder can't be, so the picture goes into `assets/` instead.
+fn with_assets(v: &Value, assets: &mut Vec<(String, Vec<u8>)>, moved_to: Option<&Path>) -> Value {
     let mut v = v.clone();
-    fn walk(v: &mut Value, assets: &mut Vec<(String, Vec<u8>)>, moved: bool) {
+    fn walk(v: &mut Value, assets: &mut Vec<(String, Vec<u8>)>, moved_to: Option<&Path>) {
         let file = v["attrs"]["file"].as_str().unwrap_or("").to_string();
         let src = v["attrs"]["src"].as_str().unwrap_or("").to_string();
-        if v["type"] == "image" && moved && !file.is_empty() && is_local(&file) && src.starts_with("data:") {
+        if let Some(dir) = moved_to.filter(|_| v["type"] == "image" && !file.is_empty() && is_local(&file) && src.starts_with("data:")) {
             if inside_folder(&file) {
                 if let Some((_, bytes)) = decode_data_url(&src) {
-                    let name = file.trim_start_matches("./").to_string();
+                    let name = free_name(dir, file.trim_start_matches("./"), &bytes, assets);
+                    if name != file.trim_start_matches("./") {
+                        v["attrs"]["file"] = json!(name);
+                    }
                     if !assets.iter().any(|(n, _)| *n == name) {
                         assets.push((name, bytes));
                     }
@@ -1176,13 +1258,13 @@ fn with_assets(v: &Value, assets: &mut Vec<(String, Vec<u8>)>, moved: bool) -> V
             }
         }
         if let Some(c) = v.get_mut("content").and_then(Value::as_array_mut) {
-            c.iter_mut().for_each(|c| walk(c, assets, moved));
+            c.iter_mut().for_each(|c| walk(c, assets, moved_to));
         }
         if let Some(c) = v.get_mut("attrs").and_then(|a| a.get_mut("content")).and_then(Value::as_array_mut) {
-            c.iter_mut().for_each(|c| walk(c, assets, moved));
+            c.iter_mut().for_each(|c| walk(c, assets, moved_to));
         }
     }
-    walk(&mut v, assets, moved);
+    walk(&mut v, assets, moved_to);
     v
 }
 
