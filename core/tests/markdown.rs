@@ -324,6 +324,64 @@ fn lists_and_quotes_in_a_table_cell_keep_their_text() {
 }
 
 #[test]
+fn pipes_in_links_and_pictures_in_a_table_are_escaped() {
+    let src = "| A |\n|---|\n| ![A\\|B](pic.png \"t\\|u\") [x](https://e.com/?a\\|b) |\n";
+    let mut r = open(src);
+    let img = &find(&r["doc"], "image")[0]["attrs"];
+    assert_eq!(img["alt"], "A|B");
+    r["doc"]["content"][0]["content"][0]["content"][0]["content"][0]["content"][0]["text"] = json!("C");
+    let out = save(&r);
+    assert!(out.starts_with("| C |"), "{out}");
+    let again = open(&out);
+    let cells = find(&again["doc"], "tableCell");
+    assert_eq!(cells.len(), 1, "{out}");
+    let img = &find(&again["doc"], "image")[0]["attrs"];
+    assert_eq!((img["alt"].as_str(), img["title"].as_str()), (Some("A|B"), Some("t|u")), "{out}");
+    let link = text(cells[0]);
+    assert!(link.contains('x'), "{out}");
+}
+
+#[test]
+fn emphasis_inside_a_word_uses_asterisks() {
+    let r = open("Some _style_ here.\n");
+    let mut doc = r["doc"].clone();
+    doc["content"].as_array_mut().unwrap().push(json!({"type": "paragraph", "content": [
+        {"type": "text", "text": "foo"},
+        {"type": "text", "text": "bar", "marks": [{"type": "italic"}]},
+        {"type": "text", "text": " and "},
+        {"type": "text", "text": "big", "marks": [{"type": "bold"}]},
+        {"type": "text", "text": "ger"},
+    ]}));
+    let out = chaapa_core::json_to_md(&json!({"doc": doc, "md": r["md"]}), None).text;
+    assert_eq!(out, "Some _style_ here.\n\nfoo*bar* and **big**ger\n");
+    // Read back: still italic and bold.
+    let back = open(&out);
+    let p = &back["doc"]["content"][1]["content"];
+    assert_eq!(p[1]["marks"][0]["type"], "italic", "{out}");
+    assert_eq!(p[3]["marks"][0]["type"], "bold", "{out}");
+}
+
+#[test]
+fn an_encoded_picture_address_is_copied_under_its_real_name() {
+    let src_dir = std::env::temp_dir().join(format!("chaapa-enc-a-{}", std::process::id()));
+    let dst_dir = std::env::temp_dir().join(format!("chaapa-enc-b-{}", std::process::id()));
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::create_dir_all(&dst_dir).unwrap();
+    std::fs::copy(Path::new(FIXTURES).join("pic.png"), src_dir.join("my picture.png")).unwrap();
+    let r = chaapa_core::md_to_json("![P](my%20picture.png)\n", Some(&src_dir));
+    let w = chaapa_core::json_to_md(&json!({"doc": r["doc"], "md": r["md"]}), Some(&dst_dir));
+    assert_eq!(w.text, "![P](my%20picture.png)\n");
+    assert_eq!(w.assets[0].0, "my picture.png");
+    // Taken by another picture: a free name, and the address follows it, encoded.
+    std::fs::write(dst_dir.join("my picture.png"), b"other").unwrap();
+    let w = chaapa_core::json_to_md(&json!({"doc": r["doc"], "md": r["md"]}), Some(&dst_dir));
+    assert_eq!(w.text, "![P](my%20picture-2.png)\n");
+    assert_eq!(w.assets[0].0, "my picture-2.png");
+    std::fs::remove_dir_all(&src_dir).unwrap();
+    std::fs::remove_dir_all(&dst_dir).unwrap();
+}
+
+#[test]
 fn notes_keep_their_labels_and_new_ones_are_numbered() {
     let src = "A[^x] and B[^1].\n\n[^x]: Ex.\n[^1]: One.\n";
     let r = open(src);

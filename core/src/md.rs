@@ -755,6 +755,14 @@ impl Writer {
 
     /// Inline content: the marks open and close around runs of text, outside spaces.
     fn inlines(&self, nodes: &[Value], in_table: bool) -> String {
+        // `_` can't open emphasis right after a letter, or close it right before one (`foo_bar_`
+        // is plain text); `*` can.
+        if (self.style.em == '_' || self.style.strong.starts_with('_')) && inside_words(nodes) {
+            let mut style = self.style.clone();
+            style.em = '*';
+            style.strong = "**".into();
+            return Writer { style, labels: self.labels.clone() }.inlines(nodes, in_table);
+        }
         // Text that is deleted (tracked) is left out, as if the change were accepted.
         let nodes: Vec<&Value> = nodes.iter().filter(|n| !has(n, "deletion") && n["type"] != "field").collect();
         let mut out = String::new();
@@ -780,9 +788,10 @@ impl Writer {
                 let plain: String = group.iter().filter_map(|g| g["text"].as_str()).collect();
                 let bare = group.iter().all(|g| g["type"] == "text" && g.get("marks").is_none());
                 if title.is_none() && bare && plain == href && (href.starts_with("http://") || href.starts_with("https://")) {
-                    out.push_str(href);
+                    out.push_str(&pipes(href.to_string(), in_table));
                 } else {
-                    out.push_str(&format!("[{text}]({}{})", url(href), title.map(|t| format!(" \"{}\"", t.replace('"', "\\\""))).unwrap_or_default()));
+                    let dest = format!("({}{})", url(href), title.map(|t| format!(" \"{}\"", t.replace('"', "\\\""))).unwrap_or_default());
+                    out.push_str(&format!("[{text}]{}", pipes(dest, in_table)));
                 }
                 i = j;
                 continue;
@@ -795,8 +804,7 @@ impl Writer {
                         self.close_for(&mut out, &mut open, &want);
                         self.open_rest(&mut out, &mut open, &want);
                         let raw = if has(n, "code") { code_span(t) } else { t.to_string() };
-                        // A table splits its row at every unescaped |, even inside code.
-                        out.push_str(&if in_table { raw.replace('|', "\\|") } else { raw });
+                        out.push_str(&pipes(raw, in_table));
                     } else {
                         // Spaces go outside the marks: "** bold**" isn't bold.
                         let lead = t.len() - t.trim_start().len();
@@ -826,7 +834,7 @@ impl Writer {
                     let src = a["file"].as_str().filter(|s| !s.is_empty()).or(a["src"].as_str()).unwrap_or("");
                     let alt = a["alt"].as_str().unwrap_or("").replace(['[', ']'], "");
                     let title = a["title"].as_str().map(|t| format!(" \"{}\"", t.replace('"', "\\\""))).unwrap_or_default();
-                    out.push_str(&format!("![{alt}]({}{title})", url(src)));
+                    out.push_str(&pipes(format!("![{alt}]({}{title})", url(src)), in_table));
                 }
                 "footnote" => {
                     self.close_to(&mut out, &mut open, 0);
@@ -912,6 +920,36 @@ fn collect_notes<'a>(v: &'a Value, out: &mut Vec<&'a Value>) {
     }
     for c in arr(v) {
         collect_notes(c, out);
+    }
+}
+
+/// Whether emphasis or strong starts right after a letter or digit, or ends right before one.
+fn inside_words(nodes: &[Value]) -> bool {
+    let word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+    let marks = |n: &Value| [has(n, "italic"), has(n, "bold")];
+    let mut before: Option<char> = None;
+    let mut was = [false, false];
+    for n in nodes.iter().filter(|n| !has(n, "deletion") && n["type"] != "field") {
+        let text = n["text"].as_str();
+        let now = marks(n);
+        let first = text.and_then(|t| t.chars().next());
+        for k in 0..2 {
+            if (!was[k] && now[k] && word(before)) || (was[k] && !now[k] && word(first)) {
+                return true;
+            }
+        }
+        before = text.and_then(|t| t.chars().last());
+        was = now;
+    }
+    false
+}
+
+/// In a table, every | must be escaped, or it ends the cell (even inside code, links and pictures).
+fn pipes(s: String, in_table: bool) -> String {
+    if in_table {
+        s.replace('|', "\\|")
+    } else {
+        s
     }
 }
 
@@ -1193,6 +1231,19 @@ fn is_local(file: &str) -> bool {
     !file.contains("://") && !file.starts_with("data:") && !file.starts_with("mailto:")
 }
 
+/// A file path as a Markdown address: what isn't plain is %-encoded.
+fn percent_encode(path: &str) -> String {
+    let mut out = String::new();
+    for b in path.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~/".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 /// A name for a picture copied into `dir`: its own, unless a different picture has it there
 /// (or is going there), then `name-2.png`, `name-3.png`...
 fn free_name(dir: &Path, name: &str, bytes: &[u8], assets: &[(String, Vec<u8>)]) -> String {
@@ -1226,11 +1277,14 @@ fn with_assets(v: &Value, assets: &mut Vec<(String, Vec<u8>)>, moved_to: Option<
         let file = v["attrs"]["file"].as_str().unwrap_or("").to_string();
         let src = v["attrs"]["src"].as_str().unwrap_or("").to_string();
         if let Some(dir) = moved_to.filter(|_| v["type"] == "image" && !file.is_empty() && is_local(&file) && src.starts_with("data:")) {
-            if inside_folder(&file) {
+            // The address as written (`my%20picture.png`) and the file it names (`my picture.png`).
+            let path = percent_decode(file.split(['?', '#']).next().unwrap_or(&file));
+            let path = path.trim_start_matches("./").to_string();
+            if inside_folder(&path) {
                 if let Some((_, bytes)) = decode_data_url(&src) {
-                    let name = free_name(dir, file.trim_start_matches("./"), &bytes, assets);
-                    if name != file.trim_start_matches("./") {
-                        v["attrs"]["file"] = json!(name);
+                    let name = free_name(dir, &path, &bytes, assets);
+                    if name != path {
+                        v["attrs"]["file"] = json!(percent_encode(&name));
                     }
                     if !assets.iter().any(|(n, _)| *n == name) {
                         assets.push((name, bytes));
