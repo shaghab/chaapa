@@ -417,6 +417,59 @@ fn back_to_markdown_after_word_its_pictures_still_go_with_it() {
 }
 
 #[test]
+fn emphasis_that_delimiters_cannot_hold_uses_tags() {
+    let t = |text: &str, marks: Value| json!({"type": "text", "text": text, "marks": marks});
+    let plain = |text: &str| json!({"type": "text", "text": text});
+    let p = |c: Vec<Value>| json!({"type": "paragraph", "content": c});
+    let doc = json!({"type": "doc", "content": [
+        p(vec![plain("Hello"), t("!", json!([{"type": "bold"}])), plain("world")]),
+        p(vec![plain("a "), t("(note)", json!([{"type": "italic"}])), plain(" b")]),
+        p(vec![plain("x"), t("y.", json!([{"type": "italic"}])), plain("z")]),
+        p(vec![t("bold", json!([{"type": "bold"}])), plain(" and "), t("both", json!([{"type": "bold"}, {"type": "italic"}]))]),
+    ]});
+    let (md, back) = fresh(&doc);
+    assert_eq!(md, "Hello<strong>!</strong>world\n\na *(note)* b\n\nx<em>y.</em>z\n\n**bold** and ***both***\n", "{md}");
+    let marks = |i: usize, k: usize| -> Vec<String> {
+        back["content"][i]["content"][k]["marks"].as_array().into_iter().flatten().map(|m| m["type"].as_str().unwrap().to_string()).collect()
+    };
+    assert_eq!(text(&back["content"][0]), "Hello!world");
+    assert_eq!(marks(0, 1), ["bold"]);
+    assert_eq!(text(&back["content"][2]), "xy.z");
+    assert_eq!(marks(2, 1), ["italic"]);
+}
+
+#[test]
+fn emphasis_reads_back_whatever_is_around_it() {
+    let sides = ["", "a", "!", "a ", "a!", "("];
+    let insides = ["b", "!", "b!", "!b", "(b)", "b c"];
+    for style in ["*x*", "_x_"] {
+        // The file's own style is learned from its emphasis.
+        let r = open(&format!("{style} and {}\n", style.replace('x', "y").replace('*', "**").replace('_', "__")));
+        for mark in ["italic", "bold"] {
+            for before in sides {
+                for inside in insides {
+                    for after in sides.iter().map(|s| s.chars().rev().collect::<String>()) {
+                        let mut c = vec![];
+                        if !before.is_empty() { c.push(json!({"type": "text", "text": before})); }
+                        c.push(json!({"type": "text", "text": inside, "marks": [{"type": mark}]}));
+                        if !after.is_empty() { c.push(json!({"type": "text", "text": after})); }
+                        let doc = json!({"type": "doc", "content": [{"type": "paragraph", "content": c}]});
+                        let out = chaapa_core::json_to_md(&json!({"doc": doc, "md": r["md"]}), None).text;
+                        let back = open(&out);
+                        let p = &back["doc"]["content"][0];
+                        let marked: String = p["content"].as_array().unwrap().iter()
+                            .filter(|n| n["marks"].as_array().is_some_and(|m| m.iter().any(|m| m["type"] == mark)))
+                            .filter_map(|n| n["text"].as_str()).collect();
+                        assert_eq!(text(p), format!("{before}{inside}{after}"), "{out}");
+                        assert_eq!(marked, inside, "{style} {mark}: {out}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn notes_keep_their_labels_and_new_ones_are_numbered() {
     let src = "A[^x] and B[^1].\n\n[^x]: Ex.\n[^1]: One.\n";
     let r = open(src);

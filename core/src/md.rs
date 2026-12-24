@@ -288,11 +288,13 @@ impl<'s> Reader<'s> {
         }
     }
 
-    /// `<u>`, `<sub>`, `<sup>` and `<br>` become formatting; other HTML stays as written.
+    /// `<u>`, `<sub>`, `<sup>`, `<em>`, `<strong>` and `<br>` become formatting; other HTML stays as written.
     fn html_inline(&mut self, h: &str, marks: &mut Vec<Value>, out: &mut Vec<Value>) {
         let tag = h.trim().to_ascii_lowercase();
         let kind = |t: &str| match t {
             "u" | "ins" => Some("underline"),
+            "em" | "i" => Some("italic"),
+            "strong" | "b" => Some("bold"),
             "sub" => Some("subscript"),
             "sup" => Some("superscript"),
             _ => None,
@@ -764,12 +766,18 @@ impl Writer {
 
     /// Inline content: the marks open and close around runs of text, outside spaces.
     fn inlines(&self, nodes: &[Value], in_table: bool) -> String {
-        // `_` can't open emphasis right after a letter, or close it right before one (`foo_bar_`
-        // is plain text); `*` can.
-        if (self.style.em == '_' || self.style.strong.starts_with('_')) && inside_words(nodes) {
+        // Emphasis delimiters only work where CommonMark's flanking rules let them open and close
+        // (`foo_bar_` and `Hello**!**world` are plain text). Where the file's `_` can't, `*` is
+        // used; where `*` can't either, the tags <em> and <strong>.
+        if self.style.em != HTML && !emphasis_reads_back(nodes, self.style.em, self.style.strong.starts_with('_')) {
             let mut style = self.style.clone();
-            style.em = '*';
-            style.strong = "**".into();
+            if (style.em == '_' || style.strong.starts_with('_')) && emphasis_reads_back(nodes, '*', false) {
+                style.em = '*';
+                style.strong = "**".into();
+            } else {
+                style.em = HTML;
+                style.strong = HTML.to_string();
+            }
             return Writer { style, labels: self.labels.clone() }.inlines(nodes, in_table);
         }
         // Text that is deleted (tracked) is left out, as if the change were accepted.
@@ -872,6 +880,8 @@ impl Writer {
 
     fn delim(&self, m: &str, opening: bool) -> String {
         match m {
+            "bold" if self.style.em == HTML => if opening { "<strong>" } else { "</strong>" }.into(),
+            "italic" if self.style.em == HTML => if opening { "<em>" } else { "</em>" }.into(),
             "bold" => self.style.strong.clone(),
             "italic" => self.style.em.to_string(),
             "strike" => "~~".into(),
@@ -932,25 +942,72 @@ fn collect_notes<'a>(v: &'a Value, out: &mut Vec<&'a Value>) {
     }
 }
 
-/// Whether emphasis or strong starts right after a letter or digit, or ends right before one.
-fn inside_words(nodes: &[Value]) -> bool {
-    let word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
-    let marks = |n: &Value| [has(n, "italic"), has(n, "bold")];
-    let mut before: Option<char> = None;
-    let mut was = [false, false];
-    for n in nodes.iter().filter(|n| !has(n, "deletion") && n["type"] != "field") {
-        let text = n["text"].as_str();
-        let now = marks(n);
-        let first = text.and_then(|t| t.chars().next());
-        for k in 0..2 {
-            if (!was[k] && now[k] && word(before)) || (was[k] && !now[k] && word(first)) {
-                return true;
+/// Written in place of a delimiter character: emphasis as the tags <em> and <strong>.
+const HTML: char = '<';
+
+/// Whether italic (with `em`) and bold (with `_` if `strong_underscore`, else `*`) open and close
+/// where CommonMark reads them as emphasis, by its flanking rules. A mark's delimiter sits after
+/// the leading spaces of its first text and before the trailing spaces of its last (spaces go
+/// outside the marks); code, links, pictures and notes are written starting and ending with
+/// punctuation.
+fn emphasis_reads_back(nodes: &[Value], em: char, strong_underscore: bool) -> bool {
+    let ws = |c: Option<char>| c.is_none_or(char::is_whitespace);
+    let punct = |c: Option<char>| c.is_some_and(|c| !c.is_alphanumeric() && !c.is_whitespace());
+    let left = |b: Option<char>, a: Option<char>| !ws(a) && (!punct(a) || ws(b) || punct(b));
+    let right = |b: Option<char>, a: Option<char>| !ws(b) && (!punct(b) || ws(a) || punct(a));
+    let opens = |under: bool, b, a| left(b, a) && (!under || !right(b, a) || punct(b));
+    let closes = |under: bool, b, a| right(b, a) && (!under || !left(b, a) || punct(a));
+    // The first and last character each node is written with.
+    let ends = |n: &Value| -> (Option<char>, Option<char>) {
+        match (n["type"].as_str(), n["text"].as_str()) {
+            (Some("text"), Some(_)) if has(n, "code") => (Some('`'), Some('`')),
+            (Some("text"), Some(_)) if has(n, "link") => (Some('['), Some(')')),
+            (Some("text"), Some(t)) => (t.chars().next(), t.chars().last()),
+            (Some("hardBreak"), _) => (Some('\n'), Some('\n')),
+            (Some("image"), _) => (Some('!'), Some(')')),
+            _ => (Some('['), Some(']')),
+        }
+    };
+    let trimmed = |n: &Value| -> (Option<char>, Option<char>) {
+        match n["text"].as_str() {
+            Some(t) if !has(n, "code") && !has(n, "link") => (t.trim_start().chars().next(), t.trim_end().chars().last()),
+            _ => ends(n),
+        }
+    };
+    let nodes: Vec<&Value> = nodes.iter().filter(|n| !has(n, "deletion") && n["type"] != "field").collect();
+    let kinds = [("italic", em == '_'), ("bold", strong_underscore)];
+    for (i, n) in nodes.iter().enumerate() {
+        let prev = i.checked_sub(1).map(|j| nodes[j]);
+        for (mark, under) in kinds {
+            let was = prev.is_some_and(|p| has(p, mark));
+            let now = has(n, mark);
+            if now && !was {
+                // Opens before this node's text, after its leading spaces.
+                let (first, _) = ends(n);
+                let before = if ws(first) { Some(' ') } else { prev.and_then(|p| ends(p).1) };
+                if !opens(under, before, trimmed(n).0) {
+                    return false;
+                }
+            }
+            if was && !now {
+                // Closes after the previous node's text, before its trailing spaces.
+                let p = prev.unwrap();
+                let after = if ws(ends(p).1) { Some(' ') } else { ends(n).0 };
+                if !closes(under, trimmed(p).1, after) {
+                    return false;
+                }
             }
         }
-        before = text.and_then(|t| t.chars().last());
-        was = now;
     }
-    false
+    // What is still open closes at the end.
+    if let Some(p) = nodes.last() {
+        for (mark, under) in kinds {
+            if has(p, mark) && !closes(under, trimmed(p).1, None) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// In a table, every | must be escaped, or it ends the cell (even inside code, links and pictures).
