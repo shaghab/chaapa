@@ -391,6 +391,16 @@ fn an_encoded_picture_address_is_copied_under_its_real_name() {
 }
 
 #[test]
+fn a_heading_ending_in_hashes_keeps_them() {
+    let h = |t: &str| json!({"type": "heading", "attrs": {"level": 2}, "content": [{"type": "text", "text": t}]});
+    let doc = json!({"type": "doc", "content": [h("Issue #"), h("##"), h("C#"), h("Tag ##x")]});
+    let (md, back) = fresh(&doc);
+    assert_eq!(md, "## Issue \\#\n\n## \\##\n\n## C#\n\n## Tag ##x\n", "{md}");
+    let texts: Vec<String> = back["content"].as_array().unwrap().iter().map(text).collect();
+    assert_eq!(texts, ["Issue #", "##", "C#", "Tag ##x"]);
+}
+
+#[test]
 fn notes_keep_their_labels_and_new_ones_are_numbered() {
     let src = "A[^x] and B[^1].\n\n[^x]: Ex.\n[^1]: One.\n";
     let r = open(src);

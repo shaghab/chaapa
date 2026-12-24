@@ -591,6 +591,15 @@ impl Writer {
             "heading" => {
                 let lvl = b["attrs"]["level"].as_u64().unwrap_or(1).clamp(1, 6) as usize;
                 let t = self.inlines(arr(b), false).replace('\n', " ");
+                let t = t.trim_end();
+                // A run of # at the end, after a space (or as the whole text), would be read as the
+                // heading's closing sequence: escape its first one.
+                let body = t.trim_end_matches('#');
+                let t = if body.len() < t.len() && (body.is_empty() || body.ends_with([' ', '\t'])) {
+                    format!("{body}\\{}", &t[body.len()..])
+                } else {
+                    t.to_string()
+                };
                 format!("{} {}", "#".repeat(lvl), t).trim_end().to_string()
             }
             "blockquote" => {
