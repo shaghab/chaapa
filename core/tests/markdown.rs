@@ -401,6 +401,22 @@ fn a_heading_ending_in_hashes_keeps_them() {
 }
 
 #[test]
+fn back_to_markdown_after_word_its_pictures_still_go_with_it() {
+    // Opened as Markdown, saved as Word (the app keeps only where it came from), then as Markdown
+    // in another folder: the picture beside the original file is copied there.
+    let r = open("![Logo](pic.png)\n");
+    let elsewhere = Path::new(FIXTURES).join("elsewhere");
+    let md = json!({"base": r["md"]["base"]});
+    let w = chaapa_core::json_to_md(&json!({"doc": r["doc"], "md": md}), Some(&elsewhere));
+    assert_eq!(w.text, "![Logo](pic.png)\n");
+    assert_eq!(w.assets.len(), 1);
+    assert_eq!(w.assets[0].0, "pic.png");
+    // In its own folder, nothing to copy.
+    let w = chaapa_core::json_to_md(&json!({"doc": r["doc"], "md": md}), Some(Path::new(FIXTURES)));
+    assert!(w.assets.is_empty());
+}
+
+#[test]
 fn notes_keep_their_labels_and_new_ones_are_numbered() {
     let src = "A[^x] and B[^1].\n\n[^x]: Ex.\n[^1]: One.\n";
     let r = open(src);

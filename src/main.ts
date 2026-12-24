@@ -355,7 +355,10 @@ async function saveDocument(saveAs: boolean): Promise<boolean> {
     }
     // Markdown keeps a picture's own file (or web address); Word needs the picture itself.
     const doc = target.format === 'md' ? json : await normalizeImages(json)
-    const saved = await api.save(target, { doc, page, view: app.pageless ? 'pageless' : 'print', md: target.format === 'md' && app.format === 'md' ? app.md : null })
+    // Saved as Markdown again after a Word step, its pictures' files are still in the folder the
+    // Markdown came from: say which, so they are copied if the new file is elsewhere.
+    const md = target.format !== 'md' ? null : app.format === 'md' ? app.md : app.md?.base ? { base: app.md.base } : null
+    const saved = await api.save(target, { doc, page, view: app.pageless ? 'pageless' : 'print', md })
     app.path = saved.path ?? app.path
     app.name = saved.name
     // Edited while it was being saved: the file doesn't have those edits.
@@ -370,7 +373,8 @@ async function saveDocument(saveAs: boolean): Promise<boolean> {
     }
     if (saved.format !== app.format) {
       app.format = saved.format
-      if (saved.format !== 'md') app.md = null
+      // A Word document now; only where its pictures' files are is kept, for a later Markdown save.
+      if (saved.format !== 'md') app.md = app.md?.base ? { base: app.md.base } : null
       setMarkdownMode(saved.format === 'md')
     }
     // Only mark clean if nothing changed since the snapshot.
