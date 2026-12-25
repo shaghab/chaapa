@@ -27,6 +27,19 @@ export const lineStyle = (v: string) => (v.endsWith('pt') ? `line-height:${v}` :
 const numAttr = (v: string | null) => (v == null || v === '' ? null : Number(v))
 
 /** Line spacing, space before/after and left indent for paragraphs and headings. */
+/** The kind of list item the cursor is in, the innermost one: a bullet or number, or a checklist item. */
+function listItemType(editor: { state: EditorState }): 'listItem' | 'taskItem' | null {
+  const { $from } = editor.state.selection
+  for (let d = $from.depth; d > 0; d--) {
+    const n = $from.node(d).type.name
+    if (n === 'listItem' || n === 'taskItem') return n
+  }
+  return null
+}
+
+/** Containers whose blocks are laid out (and broken across pages) one by one. */
+const OPENED = new Set(['bulletList', 'orderedList', 'listItem', 'taskList', 'taskItem', 'blockquote'])
+
 export const ParagraphFormat = Extension.create({
   name: 'paragraphFormat',
 
@@ -84,13 +97,15 @@ export const ParagraphFormat = Extension.create({
       indent:
         () =>
         ({ editor, chain }) => {
-          if (editor.isActive('listItem')) return chain().sinkListItem('listItem').run()
+          const item = listItemType(editor)
+          if (item) return chain().sinkListItem(item).run()
           return chain().command(update((a) => ({ indent: Math.min(8, (a.indent || 0) + 1) }))).run()
         },
       outdent:
         () =>
         ({ editor, chain }) => {
-          if (editor.isActive('listItem')) return chain().liftListItem('listItem').run()
+          const item = listItemType(editor)
+          if (item) return chain().liftListItem(item).run()
           return chain().command(update((a) => (a.indent ? { indent: a.indent - 1 } : null))).run()
         },
     }
@@ -100,7 +115,8 @@ export const ParagraphFormat = Extension.create({
     return {
       Tab: ({ editor }) => {
         if (editor.isActive('table')) return false // move between cells
-        if (editor.isActive('listItem')) return editor.commands.sinkListItem('listItem') || true
+        const item = listItemType(editor)
+        if (item) return editor.commands.sinkListItem(item) || true
         return editor.commands.command(({ tr }) => {
           tr.insertText('\t')
           return true
@@ -467,6 +483,8 @@ export function createPagination(
   getZoom: () => number,
   getNotes: () => NoteSize[],
   onLayout: (info: PageInfo) => void,
+  /** Pageless view: one continuous sheet, no page breaks. */
+  getPageless: () => boolean = () => false,
 ) {
   return Extension.create({
     name: 'pagination',
@@ -509,7 +527,7 @@ export function createPagination(
               else if (++rounds > 6) return
               cancelAnimationFrame(raf)
               raf = requestAnimationFrame(() => {
-                const changed = layout(view, getPage(), getZoom(), getNotes(), onLayout)
+                const changed = getPageless() ? pageless(view, getPage(), getZoom(), getNotes(), onLayout) : layout(view, getPage(), getZoom(), getNotes(), onLayout)
                 if (changed) schedule(true)
               })
             }
@@ -569,6 +587,21 @@ const hashOf = (str: string) => {
   let h = 0
   for (let i = 0; i < str.length; i++) h = (Math.imul(h, 31) + str.charCodeAt(i)) | 0
   return h
+}
+
+/**
+ * Pageless view: the document is one sheet as long as its text, with the first
+ * page's margins and its footnotes at the end.
+ */
+function pageless(view: EditorView, lastPage: PageProps, zoom: number, notes: NoteSize[], onLayout: (info: PageInfo) => void): boolean {
+  if (!view.dom.isConnected) return false
+  const g = toPx(sectionsOf(view.state.doc, lastPage)[0].page)
+  const text = view.dom.getBoundingClientRect().height / zoom
+  const noteH = notes.length ? NOTE_SEPARATOR + notes.reduce((a, n) => a + n.height, 0) : 0
+  onLayout({ pages: 1, notes: [notes.map((n) => n.pos)], geoms: [{ ...g, height: g.marginTop + text + noteH + g.marginBottom, top: 0 }], secs: [0] })
+  if (pageKey.getState(view.state)?.sig === 'pageless') return false
+  view.dispatch(view.state.tr.setMeta(pageKey, { decos: DecorationSet.empty, sig: 'pageless' }).setMeta('addToHistory', false))
+  return true
 }
 
 function layout(view: EditorView, lastPage: PageProps, zoom: number, notes: NoteSize[], onLayout: (info: PageInfo) => void): boolean {
@@ -634,7 +667,7 @@ function layout(view: EditorView, lastPage: PageProps, zoom: number, notes: Note
   const units: Unit[] = []
   const add = (node: PMNode, pos: number) => {
     const name = node.type.name
-    if (name === 'bulletList' || name === 'orderedList' || name === 'listItem') {
+    if (OPENED.has(name)) {
       node.forEach((child, off) => add(child, pos + 1 + off))
       return
     }
@@ -1117,7 +1150,7 @@ function blockPieces(view: EditorView, parent: PMNode, parentPos: number) {
   const out: { pos: number; end: number; el: HTMLElement; text: boolean; brk: boolean }[] = []
   const add = (node: PMNode, pos: number) => {
     const name = node.type.name
-    if (name === 'bulletList' || name === 'orderedList' || name === 'listItem') {
+    if (OPENED.has(name)) {
       node.forEach((child, o) => add(child, pos + 1 + o))
       return
     }

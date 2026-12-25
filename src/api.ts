@@ -16,17 +16,38 @@ export interface PageSetup {
   marginLeft: number
 }
 
+export type View = 'print' | 'pageless'
+export type Format = 'docx' | 'md'
+
 export interface Opened {
   path: string | null
   name: string
   doc: any
   page: PageSetup
+  view?: View
+  format?: Format
+  /** A Markdown file as read: handed back on saving, so what wasn't changed keeps its text. */
+  md?: any
 }
 
 export interface Saved {
   path: string | null
   name: string
+  format: Format
+  /** Markdown: the file as saved, read again (its document and its `md`). */
+  /** For Markdown: the file as saved, read again, and the pictures whose address changed. */
+  reread?: { doc: any; md: any; renamed?: Record<string, string> }
 }
+
+/** Where to save: a path (desktop) or, in a browser, just a name; the format follows its extension. */
+export interface Target {
+  path: string | null
+  name: string
+  format: Format
+}
+
+export const formatOf = (name: string): Format => (/\.(md|markdown)$/i.test(name) ? 'md' : 'docx')
+const stem = (name: string) => name.replace(/\.(docx|md|markdown)$/i, '')
 
 function pickFile(accept: string): Promise<File | null> {
   return new Promise((resolve) => {
@@ -40,15 +61,16 @@ function pickFile(accept: string): Promise<File | null> {
 }
 
 async function devImport(file: Blob, name: string): Promise<Opened> {
-  const res = await fetch('/__dev/import', { method: 'POST', body: file })
+  const format = formatOf(name)
+  const res = await fetch(format === 'md' ? '/__dev/import?md' : '/__dev/import', { method: 'POST', body: file })
   if (!res.ok) throw new Error(await res.text())
   const r = await res.json()
-  return { path: null, name: name.replace(/\.docx$/i, ''), doc: r.doc, page: r.page }
+  return { path: null, name: stem(name), doc: r.doc, page: r.page, view: r.view, format, md: r.md }
 }
 
 export async function openDialog(): Promise<Opened | null> {
   if (isDesktop) return invoke<Opened | null>('open_dialog')
-  const file = await pickFile('.docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document')
+  const file = await pickFile('.docx,.md,.markdown,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/markdown')
   return file ? devImport(file, file.name) : null
 }
 
@@ -60,20 +82,56 @@ export async function launchFile(): Promise<string | null> {
   return isDesktop ? invoke<string | null>('launch_file') : null
 }
 
-export async function save(path: string | null, suggestedName: string, payload: { doc: any; page: PageSetup }): Promise<Saved | null> {
+/**
+ * Where to save. With a path (Save) that is it; otherwise (Save As, or a new document)
+ * asks, offering the document's own format first. Null if cancelled.
+ */
+export async function saveTarget(saveAs: boolean, path: string | null, name: string, format: Format): Promise<Target | null> {
+  if (path && !saveAs) return { path, name, format: formatOf(path) }
+  // In a browser there is no path: Save downloads it again under its name.
+  if (!isDesktop && !saveAs) return { path: null, name, format }
   if (isDesktop) {
-    const r = await invoke<[string, string] | null>('save', { path, suggestedName, payload })
-    return r ? { path: r[0], name: r[1] } : null
+    const p = await invoke<string | null>('save_as_dialog', { suggestedName: name, format })
+    return p ? { path: p, name: stem(p.split(/[\\/]/).pop() ?? p), format: formatOf(p) } : null
   }
-  const res = await fetch('/__dev/export', { method: 'POST', body: JSON.stringify(payload), headers: { 'content-type': 'application/json' } })
+  // In a browser the file is downloaded: its name's extension picks the format.
+  const answer = prompt('Save as (.docx or .md)', `${stem(name)}.${format}`)
+  return answer ? { path: null, name: stem(answer), format: formatOf(answer) } : null
+}
+
+export async function save(target: Target, payload: { doc: any; page: PageSetup; view?: View; md?: any }): Promise<Saved> {
+  if (isDesktop) {
+    const r = await invoke<[string, string, Format, any]>('save', { path: target.path, payload })
+    return { path: r[0], name: r[1], format: r[2], reread: r[3] ?? undefined }
+  }
+  const md = target.format === 'md'
+  const res = await fetch(md ? '/__dev/export?md' : '/__dev/export', { method: 'POST', body: JSON.stringify(payload), headers: { 'content-type': 'application/json' } })
   if (!res.ok) throw new Error(await res.text())
   const blob = await res.blob()
   const a = document.createElement('a')
   a.href = URL.createObjectURL(blob)
-  a.download = `${suggestedName}.docx`
+  a.download = `${target.name}.${target.format}`
   a.click()
   setTimeout(() => URL.revokeObjectURL(a.href), 10_000)
-  return { path: null, name: suggestedName }
+  let reread: Saved['reread']
+  if (md) {
+    const r = await devImport(blob, `${target.name}.md`)
+    reread = { doc: r.doc, md: r.md }
+  }
+  return { path: null, name: target.name, format: target.format, reread }
+}
+
+/** What Markdown can't keep of a document (fonts, colours, headers...). */
+export async function markdownLosses(doc: any): Promise<string[]> {
+  if (isDesktop) return invoke<string[]>('md_losses', { doc })
+  const res = await fetch('/__dev/md-losses', { method: 'POST', body: JSON.stringify(doc), headers: { 'content-type': 'application/json' } })
+  return res.ok ? res.json() : []
+}
+
+/** A yes/no question; `yes` names the button that goes ahead. */
+export async function askToContinue(message: string, yes: string): Promise<boolean> {
+  if (isDesktop) return invoke<boolean>('ask_continue', { message, yes })
+  return confirm(message)
 }
 
 export async function askSaveChanges(name: string): Promise<'save' | 'discard' | 'cancel'> {

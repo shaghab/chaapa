@@ -2,6 +2,7 @@
 //! document model. The model is ProseMirror/TipTap JSON, so the UI can load it
 //! directly and hand it back unchanged for saving.
 
+mod md;
 mod read;
 mod write;
 
@@ -51,15 +52,39 @@ impl PageSetup {
     }
 }
 
-/// Read a .docx file. Returns `{ "doc": <editor JSON>, "page": <PageSetup> }`.
+/// Read a .docx file. Returns `{ "doc": <editor JSON>, "page": <PageSetup>, "view": "print" | "pageless" }`.
 pub fn docx_to_json(bytes: &[u8]) -> Result<Value, String> {
     let r = read::read_docx(bytes)?;
-    Ok(json!({ "doc": r.doc, "page": r.page.to_json() }))
+    Ok(json!({ "doc": r.doc, "page": r.page.to_json(), "view": if r.pageless { "pageless" } else { "print" } }))
 }
 
 /// Write a .docx file from `{ "doc": <editor JSON>, "page": <PageSetup> }`.
 pub fn json_to_docx(payload: &Value) -> Result<Vec<u8>, String> {
     let doc = payload.get("doc").ok_or("missing doc")?;
     let page = payload.get("page").map(PageSetup::from_json).unwrap_or_default();
-    write::write_docx(doc, &page)
+    write::write_docx(doc, &page, payload["view"] == "pageless")
+}
+
+/// Read a Markdown file. Pictures with a relative path are looked for in `base`.
+/// Returns `{ "doc", "page", "view": "pageless", "md" }`; `md` goes back to `json_to_md` on saving.
+pub fn md_to_json(text: &str, base: Option<&std::path::Path>) -> Value {
+    let mut r = md::read_md(text, base);
+    r["page"] = PageSetup::default().to_json();
+    r["view"] = json!("pageless");
+    r
+}
+
+pub use md::Written;
+
+/// Write Markdown from `{ "doc", "md" }` (`md` as `md_to_json` gave it, or none for a new file),
+/// to be saved in the folder `dir` (when known). Pictures with no file of their own, and those
+/// a file saved in another folder needs there, come back as `assets`, to save next to the file
+/// (with `"embed": true` in the payload, pictures with no file stay in the text instead).
+pub fn json_to_md(payload: &Value, dir: Option<&std::path::Path>) -> Written {
+    md::write_md(payload.get("doc").unwrap_or(&Value::Null), payload.get("md").unwrap_or(&Value::Null), dir, payload["embed"] == true)
+}
+
+/// What Markdown can't keep of a document, for a warning before saving as Markdown.
+pub fn md_losses(doc: &Value) -> Vec<&'static str> {
+    md::losses(doc)
 }

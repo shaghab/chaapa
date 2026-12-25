@@ -100,9 +100,11 @@ struct Writer {
 struct ParaCtx {
     num: Option<(u32, u32)>,
     extra_indent: u32,
+    /// Inside a quote: paragraphs take the Quote style.
+    quote: bool,
 }
 
-pub fn write_docx(doc: &Value, page: &PageSetup) -> Result<Vec<u8>, String> {
+pub fn write_docx(doc: &Value, page: &PageSetup, pageless: bool) -> Result<Vec<u8>, String> {
     let mut w = Writer {
         body: String::new(),
         rels: Vec::new(),
@@ -243,7 +245,7 @@ pub fn write_docx(doc: &Value, page: &PageSetup) -> Result<Vec<u8>, String> {
         }
     }
     let even_odd = attrs["evenOdd"].as_bool() == Some(true);
-    w.package(even_odd, has_notes)
+    w.package(even_odd, has_notes, pageless)
 }
 
 /// A run of top-level blocks that Word keeps as one section.
@@ -427,21 +429,32 @@ impl Writer {
                 let lvl = b["attrs"]["level"].as_u64().unwrap_or(1).clamp(1, 6);
                 self.paragraph(b, Some(format!("Heading{lvl}")), ctx)
             }
-            "bulletList" | "orderedList" => self.list(b, list_level, ctx),
+            "bulletList" | "orderedList" | "taskList" => self.list(b, list_level, ctx),
             "table" => self.table(b),
             "pageBreak" => self.body.push_str(r#"<w:p><w:r><w:br w:type="page"/></w:r></w:p>"#),
             "horizontalRule" => self.body.push_str(
                 r#"<w:p><w:pPr><w:pBdr><w:bottom w:val="single" w:sz="6" w:space="1" w:color="auto"/></w:pBdr></w:pPr></w:p>"#,
             ),
-            "blockquote" => self.blocks(arr(b), ParaCtx { extra_indent: ctx.extra_indent + 1, ..ctx }, list_level),
+            // The Quote style indents a quote; one inside another is indented further.
+            "blockquote" => self.blocks(arr(b), ParaCtx { extra_indent: ctx.extra_indent + u32::from(ctx.quote), quote: true, ..ctx }, list_level),
             // Only the body's top level makes sections of these (see `regions`); elsewhere,
             // such as in a header, columns keep their text and a section break is dropped.
             "columns" => self.blocks(arr(b), ctx, list_level),
             "sectionBreak" => {}
-            "codeBlock" => {
-                let text = arr(b).iter().filter_map(|t| t["text"].as_str()).collect::<String>();
+            // A code block is one Source Code paragraph per line, as Pandoc writes it.
+            "codeBlock" | "htmlBlock" => {
+                let text = if b["type"] == "htmlBlock" {
+                    b["attrs"]["html"].as_str().unwrap_or("").trim_end_matches('\n').to_string()
+                } else {
+                    arr(b).iter().filter_map(|t| t["text"].as_str()).collect::<String>()
+                };
+                let ind = ctx.extra_indent + u32::from(ctx.quote);
                 for line in text.split('\n') {
-                    self.body.push_str(r#"<w:p><w:pPr><w:spacing w:after="0"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Consolas" w:hAnsi="Consolas"/></w:rPr>"#);
+                    self.body.push_str(r#"<w:p><w:pPr><w:pStyle w:val="SourceCode"/>"#);
+                    if ind > 0 {
+                        let _ = write!(self.body, r#"<w:ind w:left="{}"/>"#, ind * 720);
+                    }
+                    self.body.push_str(r#"</w:pPr><w:r><w:rPr><w:rFonts w:ascii="Consolas" w:hAnsi="Consolas" w:cs="Consolas"/></w:rPr>"#);
                     self.text_runs(line, false);
                     self.body.push_str("</w:r></w:p>");
                 }
@@ -492,10 +505,15 @@ impl Writer {
             for c in arr(li) {
                 match c["type"].as_str() {
                     Some("paragraph") | Some("heading") if first => {
+                        // A checklist item is a bullet whose text starts with a box, ticked or not.
+                        if li["type"] == "taskItem" {
+                            let bx = if li["attrs"]["checked"] == true { "\u{2612}" } else { "\u{2610}" };
+                            self.para_prefix = Some(format!(r#"<w:r><w:t xml:space="preserve">{bx} </w:t></w:r>"#));
+                        }
                         self.paragraph(c, None, ParaCtx { num: Some((num_id, level.min(8))), ..ctx });
                     }
-                    Some("bulletList") | Some("orderedList") => self.list(c, level + 1, ctx),
-                    _ => self.block(c, ParaCtx { num: None, extra_indent: ctx.extra_indent + level + 1 }, level),
+                    Some("bulletList") | Some("orderedList") | Some("taskList") => self.list(c, level + 1, ctx),
+                    _ => self.block(c, ParaCtx { num: None, extra_indent: ctx.extra_indent + level + 1, ..ctx }, level),
                 }
                 first = false;
             }
@@ -509,6 +527,8 @@ impl Writer {
             let _ = write!(ppr, r#"<w:pStyle w:val="{s}"/>"#);
         } else if ctx.num.is_some() {
             ppr.push_str(r#"<w:pStyle w:val="ListParagraph"/>"#);
+        } else if ctx.quote {
+            ppr.push_str(r#"<w:pStyle w:val="Quote"/>"#);
         }
         if let Some((id, lvl)) = ctx.num {
             let _ = write!(ppr, r#"<w:numPr><w:ilvl w:val="{lvl}"/><w:numId w:val="{id}"/></w:numPr>"#);
@@ -929,7 +949,7 @@ impl Writer {
         self.body.push_str("</w:tbl>");
     }
 
-    fn package(self, even_odd: bool, has_notes: bool) -> Result<Vec<u8>, String> {
+    fn package(self, even_odd: bool, has_notes: bool, pageless: bool) -> Result<Vec<u8>, String> {
         let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
         let opt = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
         let mut put = |path: &str, data: &[u8]| -> Result<(), String> {
@@ -948,6 +968,10 @@ impl Writer {
         put("docProps/core.xml", CORE_XML.as_bytes())?;
         put("word/styles.xml", STYLES_XML.as_bytes())?;
         let mut settings = SETTINGS_XML.to_string();
+        if pageless {
+            // Word's Web Layout is its pageless view.
+            settings = settings.replace("<w:defaultTabStop", r#"<w:view w:val="web"/><w:defaultTabStop"#);
+        }
         if even_odd {
             settings = settings.replace("<w:characterSpacingControl", "<w:evenAndOddHeaders/><w:characterSpacingControl");
         }
@@ -1009,10 +1033,16 @@ fn rpr(marks: &[Value], link: bool) -> String {
     let has = |t: &str| marks.iter().any(|m| m["type"] == t);
     let ts = marks.iter().find(|m| m["type"] == "textStyle").map(|m| &m["attrs"]);
     let mut o = String::new();
+    // Code (and raw HTML from Markdown) is in Pandoc's Verbatim Char style.
+    let code = has("code") || has("rawHtml");
     if link {
         o.push_str(r#"<w:rStyle w:val="Hyperlink"/>"#);
+    } else if code {
+        o.push_str(r#"<w:rStyle w:val="VerbatimChar"/>"#);
     }
-    if let Some(f) = ts.and_then(|a| a["fontFamily"].as_str()) {
+    if code {
+        o.push_str(r#"<w:rFonts w:ascii="Consolas" w:hAnsi="Consolas" w:cs="Consolas"/>"#);
+    } else if let Some(f) = ts.and_then(|a| a["fontFamily"].as_str()) {
         let f = esc(f.split(',').next().unwrap_or(f).trim().trim_matches(|c| c == '"' || c == '\''));
         let _ = write!(o, r#"<w:rFonts w:ascii="{f}" w:hAnsi="{f}" w:cs="{f}" w:eastAsia="{f}"/>"#);
     }
@@ -1118,7 +1148,7 @@ const STYLES_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes
 <w:style w:type="paragraph" w:styleId="Heading4"><w:name w:val="heading 4"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:uiPriority w:val="9"/><w:unhideWhenUsed/><w:qFormat/><w:pPr><w:keepNext/><w:keepLines/><w:spacing w:before="40" w:after="0"/><w:outlineLvl w:val="3"/></w:pPr><w:rPr><w:rFonts w:ascii="Calibri Light" w:hAnsi="Calibri Light"/><w:i/><w:color w:val="2F5496"/></w:rPr></w:style>
 <w:style w:type="paragraph" w:styleId="Heading5"><w:name w:val="heading 5"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:uiPriority w:val="9"/><w:unhideWhenUsed/><w:qFormat/><w:pPr><w:keepNext/><w:keepLines/><w:spacing w:before="40" w:after="0"/><w:outlineLvl w:val="4"/></w:pPr><w:rPr><w:rFonts w:ascii="Calibri Light" w:hAnsi="Calibri Light"/><w:color w:val="2F5496"/></w:rPr></w:style>
 <w:style w:type="paragraph" w:styleId="Heading6"><w:name w:val="heading 6"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:uiPriority w:val="9"/><w:unhideWhenUsed/><w:qFormat/><w:pPr><w:keepNext/><w:keepLines/><w:spacing w:before="40" w:after="0"/><w:outlineLvl w:val="5"/></w:pPr><w:rPr><w:rFonts w:ascii="Calibri Light" w:hAnsi="Calibri Light"/><w:color w:val="1F3763"/></w:rPr></w:style>
-<w:style w:type="paragraph" w:styleId="ListParagraph"><w:name w:val="List Paragraph"/><w:basedOn w:val="Normal"/><w:uiPriority w:val="34"/><w:qFormat/><w:pPr><w:ind w:left="720"/><w:contextualSpacing/></w:pPr></w:style>
+<w:style w:type="paragraph" w:customStyle="1" w:styleId="SourceCode"><w:name w:val="Source Code"/><w:basedOn w:val="Normal"/><w:qFormat/><w:pPr><w:shd w:val="clear" w:color="auto" w:fill="F6F8FA"/><w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:rPr><w:rFonts w:ascii="Consolas" w:hAnsi="Consolas" w:cs="Consolas"/><w:sz w:val="20"/></w:rPr></w:style><w:style w:type="character" w:customStyle="1" w:styleId="VerbatimChar"><w:name w:val="Verbatim Char"/><w:basedOn w:val="DefaultParagraphFont"/><w:rPr><w:rFonts w:ascii="Consolas" w:hAnsi="Consolas" w:cs="Consolas"/><w:sz w:val="20"/><w:shd w:val="clear" w:color="auto" w:fill="F0F0F0"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Quote"><w:name w:val="Quote"/><w:basedOn w:val="Normal"/><w:qFormat/><w:pPr><w:pBdr><w:left w:val="single" w:sz="18" w:space="8" w:color="D0D7DE"/></w:pBdr><w:ind w:left="360"/></w:pPr><w:rPr><w:color w:val="59636E"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="ListParagraph"><w:name w:val="List Paragraph"/><w:basedOn w:val="Normal"/><w:uiPriority w:val="34"/><w:qFormat/><w:pPr><w:ind w:left="720"/><w:contextualSpacing/></w:pPr></w:style>
 <w:style w:type="character" w:default="1" w:styleId="DefaultParagraphFont"><w:name w:val="Default Paragraph Font"/><w:uiPriority w:val="1"/><w:semiHidden/><w:unhideWhenUsed/></w:style>
 <w:style w:type="character" w:styleId="Hyperlink"><w:name w:val="Hyperlink"/><w:basedOn w:val="DefaultParagraphFont"/><w:uiPriority w:val="99"/><w:unhideWhenUsed/><w:rPr><w:color w:val="0563C1"/><w:u w:val="single"/></w:rPr></w:style>
 <w:style w:type="character" w:styleId="FootnoteReference"><w:name w:val="footnote reference"/><w:basedOn w:val="DefaultParagraphFont"/><w:uiPriority w:val="99"/><w:unhideWhenUsed/><w:rPr><w:vertAlign w:val="superscript"/></w:rPr></w:style>

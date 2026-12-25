@@ -697,3 +697,47 @@ fn a_floating_text_box_after_a_non_paragraph_gets_its_own() {
     let after = &xml[xml.find(">Item<").unwrap()..];
     assert!(!after[..after.find("<wp:anchor ").unwrap()].contains("<w:p>"), "{xml}");
 }
+
+#[test]
+fn the_pageless_view_is_kept_as_web_layout() {
+    let doc = json!({"type": "doc", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "Hi"}]}]});
+    let page = json!({"width": 8.5, "height": 11.0, "marginTop": 1.0, "marginRight": 1.0, "marginBottom": 1.0, "marginLeft": 1.0});
+    let web = chaapa_core::json_to_docx(&json!({"doc": doc, "page": page, "view": "pageless"})).unwrap();
+    assert_eq!(chaapa_core::docx_to_json(&web).unwrap()["view"], "pageless");
+    let print = chaapa_core::json_to_docx(&json!({"doc": doc, "page": page})).unwrap();
+    assert_eq!(chaapa_core::docx_to_json(&print).unwrap()["view"], "print");
+}
+
+#[test]
+fn code_quotes_and_checklists_come_back_from_docx() {
+    let t = |s: &str| json!({"type": "text", "text": s});
+    let p = |s: &str| json!({"type": "paragraph", "content": [t(s)]});
+    let doc = json!({"type": "doc", "content": [
+        {"type": "paragraph", "content": [t("Run "), {"type": "text", "text": "cargo test", "marks": [{"type": "code"}]}, t(" now.")]},
+        {"type": "codeBlock", "attrs": {"language": "rust"}, "content": [t("fn main() {\n    println!(\"hi\");\n}")]},
+        {"type": "blockquote", "content": [p("Quoted one."), p("Quoted two.")]},
+        p("Between."),
+        {"type": "taskList", "content": [
+            {"type": "taskItem", "attrs": {"checked": true}, "content": [p("Done")]},
+            {"type": "taskItem", "attrs": {"checked": false}, "content": [p("To do")]},
+        ]},
+        {"type": "codeBlock", "content": [t("second")]},
+    ]});
+    let page = json!({"width": 8.5, "height": 11.0, "marginTop": 1.0, "marginRight": 1.0, "marginBottom": 1.0, "marginLeft": 1.0});
+    let bytes = chaapa_core::json_to_docx(&json!({"doc": doc, "page": page})).unwrap();
+    let back = chaapa_core::docx_to_json(&bytes).unwrap()["doc"].clone();
+    let blocks = back["content"].as_array().unwrap();
+    let types: Vec<&str> = blocks.iter().map(|b| b["type"].as_str().unwrap()).collect();
+    assert_eq!(types, ["paragraph", "codeBlock", "blockquote", "paragraph", "taskList", "codeBlock"]);
+    let code = &blocks[0]["content"][1];
+    assert_eq!(code["text"], "cargo test");
+    assert_eq!(code["marks"], json!([{"type": "code"}]));
+    assert_eq!(blocks[1]["content"][0]["text"], "fn main() {\n    println!(\"hi\");\n}");
+    assert_eq!(blocks[2]["content"].as_array().unwrap().len(), 2);
+    assert_eq!(blocks[2]["content"][1]["content"][0]["text"], "Quoted two.");
+    let items = blocks[4]["content"].as_array().unwrap();
+    assert_eq!(items[0]["attrs"]["checked"], true);
+    assert_eq!(items[0]["content"][0]["content"][0]["text"], "Done");
+    assert_eq!(items[1]["attrs"]["checked"], false);
+    assert_eq!(blocks[5]["content"][0]["text"], "second");
+}

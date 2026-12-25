@@ -10,3 +10,4 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 serde_json = "1"
 base64 = "0.22"
 imagesize = "0.13"
+comrak = { version = "1.4.0", default-features = false }

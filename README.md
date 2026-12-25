@@ -1,7 +1,7 @@
 # Chaapa
 
 A lightweight Word-style word processor for Windows that opens and saves
-`.docx` files. It covers the 20% of Word that people use 80% of the time.
+`.docx` and Markdown (`.md`) files. It covers the 20% of Word that people use 80% of the time.
 
 Built with **Rust** ([Tauri 2](https://tauri.app)). The window uses the
 Windows WebView2 runtime, so the app is small (about 10 MB) and starts fast.
@@ -10,9 +10,9 @@ Windows WebView2 runtime, so the app is small (about 10 MB) and starts fast.
 
 | Area | What you get |
 | --- | --- |
-| **File** | New, Open (.docx), Save, Save As, Print / Save as PDF, double-click a .docx in Explorer to open it, drag a .docx onto the window, "Save changes?" prompt on close |
-| **Font** | Font family, size, grow/shrink, **bold**, *italic*, underline, strikethrough, subscript, superscript, font colour, highlight, clear formatting |
-| **Paragraph** | Bullets, numbering, nested lists (Tab / Shift+Tab), indent, align left/center/right/justify, line spacing, space before/after |
+| **File** | New, Open (.docx, .md), Save, Save As (pick .docx or .md), Print / Save as PDF, double-click a .docx or .md in Explorer to open it, drag one onto the window, "Save changes?" prompt on close |
+| **Font** | Font family, size, grow/shrink, **bold**, *italic*, underline, strikethrough, subscript, superscript, font colour, highlight, `inline code` (Ctrl+`), clear formatting |
+| **Paragraph** | Bullets, numbering, checklists, nested lists (Tab / Shift+Tab), quotes, code blocks, indent, align left/center/right/justify, line spacing, space before/after |
 | **Styles** | Normal, Heading 1–4 (Heading 5–6 are read from files too; Title opens as Heading 1) |
 | **Insert** | Tables (grid picker), pictures (button, paste, or drag and drop), links, page breaks, horizontal lines, today's date, text boxes, comments |
 | **Header & Footer** | Double-click the top or bottom of a page (or Insert → Header / Footer / Page Number): page numbers, "Page X of Y", pictures, Different First Page, Different Odd & Even Pages. Each section has its own headers and footers, or Link to Previous to show the previous section's; Format Numbers sets a section's number style (1, i, I, a, A) and where its numbering restarts |
@@ -20,7 +20,7 @@ Windows WebView2 runtime, so the app is small (about 10 MB) and starts fast.
 | **Picture** | For a picture, or the text box the cursor is in. Wrap Text: In Line, Square, Top and Bottom, Behind, In Front; position left / center / right. Pictures and text boxes keep their place on the page from Word, and Behind or In Front ones can be dragged to a new place. EMF and WMF pictures are shown and saved back unchanged |
 | **Table** | Insert/delete rows and columns, merge and split cells, header row (repeated at the top of each page the table goes on to), keep row together, cell shading, column resize |
 | **Layout** | Margins (Normal/Narrow/Moderate/Wide), Portrait/Landscape, Letter/A4/Legal/A5/Executive, each for the section the cursor is in; section breaks (Next Page, Continuous); one, two or three columns |
-| **View** | Print Layout with real pages: long paragraphs and tables continue on the next page, with widow/orphan control and room for footnotes; zoom (Ctrl+wheel, slider), page width |
+| **View** | Pageless (one long sheet, no page breaks, headers or footers; the default for Markdown) or Print Layout with real pages: long paragraphs and tables continue on the next page, with widow/orphan control and room for footnotes; zoom (Ctrl+wheel, slider), page width |
 | **Editing** | Undo/redo, Find & Replace (match case), spell check, word count, "Page X of Y" |
 
 ### Keyboard shortcuts (same as Word)
@@ -33,6 +33,29 @@ Windows WebView2 runtime, so the app is small (about 10 MB) and starts fast.
 `Ctrl+F` find · `Ctrl+H` replace · `Ctrl+Click` open a link ·
 `Ctrl+Alt+M` comment · `Ctrl+Alt+F` footnote · `Ctrl+Alt+D` endnote ·
 `Ctrl+Shift+E` Track Changes · `Esc` leave a header, footer or note
+
+### Markdown
+
+A `.md` file opens in Pageless view, with the buttons for what Markdown can't
+hold (fonts, colours, alignment, headers and footers, page layout, text boxes,
+Track Changes) turned off; pasted text keeps only what Markdown can. It reads
+CommonMark with GitHub's tables, strikethrough, task lists, autolinks and
+footnotes, plus front matter, `<u>`, `<sub>`, `<sup>` and `<br>`. Other HTML is
+kept as it was.
+
+Saving changes as little of the file as it can: a file saved with no edits is
+the same byte for byte, and after an edit only the blocks that changed are
+written afresh, in the file's own style (`*` or `-` bullets, `_` or `*`
+emphasis, fences, line endings). Pictures keep their path; new ones are saved in
+an `assets` folder beside the file. Saving a Word document as Markdown first
+says what will be lost; the document then becomes the Markdown file, and Save
+As `.docx` turns it back.
+
+Not kept by Markdown: reference links in an edited paragraph are written inline
+(their definitions stay), a footnote written in the middle of a file moves
+to the end once the file changes, and a list, quote or code block in a table
+cell becomes lines of text (`•`, `1.`, `☐` kept as text), as a Markdown table
+cell holds only one line.
 
 ### What .docx content is kept
 
@@ -47,8 +70,11 @@ own page size, orientation and margins (next-page and continuous breaks),
 columns, headers and footers per section (default, first page, even pages,
 linked to the previous section or not) with page-number fields, page numbering
 per section (restart, number format), repeated table header rows, footnotes,
-endnotes, comments, tracked insertions and deletions, and text boxes (in line or
-positioned).
+endnotes, comments, tracked insertions and deletions, text boxes (in line or
+positioned), and the Pageless view (as Word's Web Layout). Code, quotes and
+checklists are written with Word's "Source Code", "Verbatim Char" and "Quote"
+styles and ☐ / ☒ boxes, as Pandoc does, and come back as code, quotes and
+checklists.
 
 Known limits:
 
@@ -83,7 +109,7 @@ Known limits:
 ## Project layout
 
 ```
-core/        Rust library: .docx <-> document model (+ tests, + chaapa-cli)
+core/        Rust library: .docx and .md <-> document model (+ tests, + chaapa-cli)
 src-tauri/   Rust desktop app: window, native Open/Save dialogs, file access
 src/         Editor UI (TypeScript, TipTap/ProseMirror) shown in WebView2
 index.html   Ribbon, page, status bar
@@ -138,4 +164,5 @@ The converter can also be used from the command line:
 
 ```bash
 cargo run -p chaapa-core --bin chaapa-cli -- import file.docx > file.json
+cargo run -p chaapa-core --bin chaapa-cli -- import notes.md --md > notes.json
 ```

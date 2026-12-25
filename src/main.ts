@@ -1,3 +1,4 @@
+import { TaskList, TaskItem } from '@tiptap/extension-list'
 import './style.css'
 import { Editor } from '@tiptap/core'
 import { EditorState, Selection, TextSelection } from '@tiptap/pm/state'
@@ -9,7 +10,7 @@ import TextAlign from '@tiptap/extension-text-align'
 import Subscript from '@tiptap/extension-subscript'
 import Superscript from '@tiptap/extension-superscript'
 import { Table, TableHeader } from '@tiptap/extension-table'
-import { NodeRange, type Node as PMNode } from '@tiptap/pm/model'
+import { Fragment, NodeRange, Slice, type Node as PMNode } from '@tiptap/pm/model'
 import { createIcons, icons } from './icons'
 import * as api from './api'
 import type { PageSetup } from './api'
@@ -18,7 +19,7 @@ import {
   type SearchState, type PageProps, type SectionStart,
 } from './extensions'
 import {
-  WordDocument, Field, Footnote, CommentMark, Insertion, Deletion, TrackChanges, TextBox, WordImage, Endnotes, LineMetrics,
+  WordDocument, Field, Footnote, HtmlBlock, RawHtml, CommentMark, Insertion, Deletion, TrackChanges, TextBox, WordImage, Endnotes, LineMetrics,
   review, resolveChanges, collectChanges, lineFactor, clearLineFactors, refreshFields,
 } from './features'
 import { setupFloats } from './floats'
@@ -45,6 +46,12 @@ const app = {
   page: { ...DEFAULT_PAGE },
   zoom: 100,
   pages: 1,
+  /** Pageless view (Word's Web Layout): one continuous sheet. */
+  pageless: false,
+  /** The file's format: a Markdown file can't keep fonts, colours, page layout... */
+  format: 'docx' as api.Format,
+  /** A Markdown file as read (or last saved), handed back on saving. */
+  md: null as any,
   fontColor: '#ff0000',
   highlight: '#ffff00',
 }
@@ -62,9 +69,6 @@ const zoomBox = $('#zoom-box')
 const contentExtensions = (): AnyExtension[] => [
   StarterKit.configure({
     document: false,
-    code: false,
-    codeBlock: false,
-    blockquote: false,
     heading: { levels: [1, 2, 3, 4, 5, 6] },
     link: { openOnClick: false, autolink: true, defaultProtocol: 'https' },
   }),
@@ -77,6 +81,10 @@ const contentExtensions = (): AnyExtension[] => [
   TextAlign.configure({ types: ['heading', 'paragraph'], alignments: ['left', 'center', 'right', 'justify'] }),
   Subscript,
   Superscript,
+  TaskList,
+  TaskItem.configure({ nested: true }),
+  HtmlBlock,
+  RawHtml,
   WordImage.configure({
     inline: true,
     allowBase64: true,
@@ -112,6 +120,7 @@ const pagination = createPagination(
     window.dispatchEvent(new Event('chaapa:layouted'))
     scheduleUI()
   },
+  () => app.pageless,
 )
 /** The paper is as wide as the widest page. */
 let paperW = px(DEFAULT_PAGE.width)
@@ -125,6 +134,7 @@ const editor = new Editor({
   editorProps: {
     attributes: { spellcheck: 'true', 'aria-label': 'Document' },
     handlePaste: (_view, event) => insertImageFiles(event.clipboardData?.files),
+    transformPasted: (slice) => (app.format === 'md' ? markdownSlice(slice) : slice),
     handleDrop: (_view, event) => insertImageFiles((event as DragEvent).dataTransfer?.files),
     handleClick: (_view, _pos, event) => {
       const a = (event.target as HTMLElement).closest('a')
@@ -171,6 +181,7 @@ function schedulePlace() {
 }
 const chrome = setupChrome({
   placeStatic: (root, page) => floats?.placeStatic(root, page),
+  pageless: () => app.pageless,
   editor,
   paper,
   page: () => app.page,
@@ -284,6 +295,10 @@ async function newDocument() {
   app.name = `Document${untitledCount}`
   app.dirty = false
   app.page = { ...DEFAULT_PAGE }
+  app.format = 'docx'
+  app.md = null
+  setMarkdownMode(false)
+  setView(false)
   applyPage()
   loadDocument({ type: 'doc', content: [{ type: 'paragraph' }] })
   updateTitle()
@@ -298,6 +313,10 @@ async function openDocument(path?: string) {
     app.path = opened.path
     app.name = opened.name
     app.page = { ...DEFAULT_PAGE, ...opened.page }
+    app.format = opened.format ?? 'docx'
+    app.md = opened.md ?? null
+    setMarkdownMode(app.format === 'md')
+    setView(opened.view === 'pageless')
     applyPage()
     loadDocument(await renderMetafiles(opened.doc))
     app.dirty = false
@@ -311,6 +330,8 @@ async function openDocument(path?: string) {
 
 async function saveDocument(saveAs: boolean): Promise<boolean> {
   try {
+    const target = await api.saveTarget(saveAs, app.path, app.name, app.format)
+    if (!target) return false
     showBusy(true)
     // An open header, footer or note editor holds edits the document doesn't have yet.
     chrome.flush()
@@ -318,13 +339,49 @@ async function saveDocument(saveAs: boolean): Promise<boolean> {
     const revision = app.revision
     const json = editor.getJSON()
     const page = { ...app.page }
-    const doc = await normalizeImages(json)
-    const saved = await api.save(saveAs ? null : app.path, app.name, { doc, page })
-    if (!saved) return false
+    const toMarkdown = target.format === 'md' && app.format !== 'md'
+    if (toMarkdown) {
+      // As Word does for plain text: say what will be lost, and let the user change their mind.
+      const losses = await api.markdownLosses(json)
+      if (losses.length) {
+        showBusy(false)
+        const go = await api.askToContinue(
+          `Markdown can't keep some of this document: ${losses.join(', ')}.\n\nSave it as Markdown anyway? The document you have open will then be the Markdown file.`,
+          'Save as Markdown',
+        )
+        if (!go) return false
+        showBusy(true)
+      }
+    }
+    // Markdown keeps a picture's own file (or web address); Word needs the picture itself.
+    const doc = target.format === 'md' ? json : await normalizeImages(json)
+    // Saved as Markdown again after a Word step, its pictures' files are still in the folder the
+    // Markdown came from: say which, so they are copied if the new file is elsewhere.
+    const md = target.format !== 'md' ? null : app.format === 'md' ? app.md : app.md?.base ? { base: app.md.base } : null
+    const saved = await api.save(target, { doc, page, view: app.pageless ? 'pageless' : 'print', md })
     app.path = saved.path ?? app.path
     app.name = saved.name
+    // Edited while it was being saved: the file doesn't have those edits.
+    const edited = app.revision !== revision
+    if (saved.format === 'md' && saved.reread) {
+      app.md = saved.reread.md
+      // Turned into Markdown: show what the file now holds, unless it was edited while saving
+      // (those edits are kept, unsaved, and go into the file on the next save).
+      if (toMarkdown && !edited) loadDocument(saved.reread.doc)
+      else {
+        followRenamedPictures(saved.reread.renamed ?? {})
+        syncNoteCopies(json, saved.reread.doc)
+      }
+      if (toMarkdown) setView(true)
+    }
+    if (saved.format !== app.format) {
+      app.format = saved.format
+      // A Word document now; only where its pictures' files are is kept, for a later Markdown save.
+      if (saved.format !== 'md') app.md = app.md?.base ? { base: app.md.base } : null
+      setMarkdownMode(saved.format === 'md')
+    }
     // Only mark clean if nothing changed since the snapshot.
-    if (app.revision === revision) app.dirty = false
+    if (!edited) app.dirty = false
     updateTitle()
     return true
   } catch (e) {
@@ -333,6 +390,62 @@ async function saveDocument(saveAs: boolean): Promise<boolean> {
   } finally {
     showBusy(false)
   }
+}
+
+/** A note referred to more than once has a copy at each reference; the file has one text for it,
+ *  that of the copy that was edited. After a save, the other copies take that text too (each copy
+ *  that hasn't changed since the save began: an edit made meanwhile is kept). */
+function syncNoteCopies(snapshot: any, saved: any) {
+  const notes = (doc: any) => {
+    const out: any[] = []
+    const walk = (v: any) => {
+      if (Array.isArray(v)) v.forEach(walk)
+      else if (v && typeof v === 'object') {
+        if (v.type === 'footnote') out.push(v)
+        else walk(v.content)
+      }
+    }
+    walk(doc?.content)
+    return out
+  }
+  const text = new Map<string, any>()
+  const count = new Map<string, number>()
+  for (const n of notes(saved)) if (n.attrs?.label && !text.has(n.attrs.label)) text.set(n.attrs.label, n.attrs.content)
+  const before = notes(snapshot)
+  for (const n of before) if (n.attrs?.label) count.set(n.attrs.label, (count.get(n.attrs.label) ?? 0) + 1)
+  const tr = editor.state.tr
+  let i = 0
+  editor.state.doc.descendants((n, pos) => {
+    if (n.type.name !== 'footnote') return
+    const was = before[i++]
+    const label = n.attrs.label
+    if (!label || (count.get(label) ?? 0) < 2 || !text.has(label) || was?.attrs?.label !== label) return false
+    const same = (a: any, b: any) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null)
+    if (same(n.attrs.content, was.attrs.content) && !same(n.attrs.content, text.get(label))) tr.setNodeMarkup(pos, undefined, { ...n.attrs, content: text.get(label) })
+    return false
+  })
+  if (tr.docChanged) editor.view.dispatch(tr.setMeta('addToHistory', false))
+}
+
+/** Saved into another folder, some pictures were saved under a new name: the document uses it
+ *  from now on (not an edit, and not undoable). */
+function followRenamedPictures(renamed: Record<string, string>) {
+  if (!Object.keys(renamed).length) return
+  const tr = editor.state.tr
+  // Pictures in a note are in its content attribute.
+  const inJson = (v: any): any =>
+    Array.isArray(v) ? v.map(inJson)
+    : v && typeof v === 'object'
+      ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, k === 'attrs' && v.type === 'image' && renamed[(x as any)?.file] !== undefined ? { ...(x as any), file: renamed[(x as any).file] || null } : inJson(x)]))
+      : v
+  editor.state.doc.descendants((n, pos) => {
+    if (n.type.name === 'image' && renamed[n.attrs.file] !== undefined) tr.setNodeMarkup(pos, undefined, { ...n.attrs, file: renamed[n.attrs.file] || null })
+    if (n.attrs.content) {
+      const content = inJson(n.attrs.content)
+      if (JSON.stringify(content) !== JSON.stringify(n.attrs.content)) tr.setNodeMarkup(pos, undefined, { ...n.attrs, content })
+    }
+  })
+  if (tr.docChanged) editor.view.dispatch(tr.setMeta('addToHistory', false))
 }
 
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e))
@@ -419,6 +532,96 @@ function toPng(src: string): Promise<string> {
 }
 
 // ================================================================ page setup & zoom
+
+// ================================================================ Markdown mode
+
+/** What a Markdown file can't keep: its buttons are turned off for one. */
+const MD_OFF = new Set([
+  'alignLeft', 'alignCenter', 'alignRight', 'alignJustify', 'fontColor', 'highlight', 'growFont', 'shrinkFont',
+  'header', 'footer', 'gotoHeader', 'gotoFooter', 'pageNumber', 'pageXofY', 'formatPageNumbers', 'titlePage', 'evenOdd', 'linkPrev',
+  'textBox', 'endnote', 'pageBreak', 'keepRow', 'mergeCells', 'splitCell',
+  'newComment', 'deleteComment', 'nextComment', 'prevComment',
+  'trackChanges', 'acceptAll', 'acceptChange', 'rejectAll', 'rejectChange', 'nextChange', 'prevChange',
+])
+const MD_OFF_MENUS = new Set(['breaks-menu', 'color-menu', 'columns-menu', 'highlight-menu', 'margins-menu', 'orientation-menu', 'shading-menu', 'size-menu', 'spacing-menu'])
+/** The formatting Markdown can write. */
+const MD_MARKS = new Set(['bold', 'italic', 'strike', 'code', 'link', 'underline', 'subscript', 'superscript', 'rawHtml'])
+
+function setMarkdownMode(on: boolean) {
+  document.body.classList.toggle('md-mode', on)
+  for (const el of $$<HTMLButtonElement>('[data-cmd], [data-menu], [data-wrap], [data-img-align]')) {
+    const off = MD_OFF.has(el.dataset.cmd ?? '') || MD_OFF_MENUS.has(el.dataset.menu ?? '') || el.dataset.wrap !== undefined || el.dataset.imgAlign !== undefined
+    if (on && off) {
+      el.disabled = true
+      el.dataset.mdOff = ''
+    } else if (el.dataset.mdOff !== undefined) {
+      el.disabled = false
+      delete el.dataset.mdOff
+    }
+  }
+  fontSelect.disabled = on
+  sizeInput.disabled = on
+  $('#st-format').hidden = !on
+  if (on && review.tracking) review.tracking = false
+  scheduleUI()
+}
+
+/** Pasted into a Markdown file: only what Markdown can keep. */
+function markdownSlice(slice: Slice): Slice {
+  const plain = (frag: Fragment): Fragment => {
+    const out: PMNode[] = []
+    frag.forEach((n) => {
+      const marks = n.marks.filter((m) => MD_MARKS.has(m.type.name))
+      if (n.isText) return out.push(n.mark(marks))
+      const attrs = { ...n.attrs }
+      for (const k of ['textAlign', 'lineHeight', 'spaceBefore', 'spaceAfter', 'backgroundColor', 'wrap', 'align', 'posX', 'posY', 'relX', 'relY', 'alignX', 'alignY']) if (k in attrs) attrs[k] = null
+      if ('indent' in attrs) attrs.indent = 0
+      out.push(n.type.create(attrs, plain(n.content), marks))
+    })
+    return Fragment.from(out)
+  }
+  return new Slice(plain(slice.content), slice.openStart, slice.openEnd)
+}
+
+/** Print Layout (pages) or Pageless (one continuous sheet). */
+function setView(pageless: boolean) {
+  if (app.pageless === pageless) return
+  // An open header or footer has no page to stay on.
+  if (pageless) chrome.close()
+  app.pageless = pageless
+  paper.classList.toggle('pageless', pageless)
+  relayout()
+  scheduleUI()
+}
+
+/** Runs `fn` in Print Layout: from Pageless, once the pages are laid out. */
+function inPrintLayout(fn: () => void) {
+  if (!app.pageless) return fn()
+  setView(false)
+  afterLayout(fn)
+}
+
+/** Runs `fn` after the next layout has been drawn (or shortly, if none comes). */
+function afterLayout(fn: () => void) {
+  let done = false
+  const go = () => {
+    if (done) return
+    done = true
+    window.removeEventListener('chaapa:layouted', go)
+    requestAnimationFrame(() => requestAnimationFrame(fn))
+  }
+  window.addEventListener('chaapa:layouted', go)
+  setTimeout(go, 400)
+}
+
+/** Printing is always in pages: Pageless view is left for the print and restored after it. */
+function printDocument() {
+  if (!app.pageless) return window.print()
+  inPrintLayout(() => {
+    window.print()
+    setView(true)
+  })
+}
 
 function applyPage() {
   applySections()
@@ -701,7 +904,7 @@ const commands: Record<string, () => unknown> = {
   open: () => openDocument(),
   save: () => saveDocument(false),
   saveAs: () => saveDocument(true),
-  print: () => window.print(),
+  print: () => printDocument(),
   undo: () => ed().chain().focus().undo().run(),
   redo: () => ed().chain().focus().redo().run(),
   cut: () => {
@@ -741,6 +944,10 @@ const commands: Record<string, () => unknown> = {
   fontColor: () => ed().chain().focus().setColor(app.fontColor).run(),
   highlight: () => ed().chain().focus().toggleHighlight({ color: app.highlight }).run(),
   bulletList: () => ed().chain().focus().toggleBulletList().run(),
+  taskList: () => ed().chain().focus().toggleTaskList().run(),
+  blockquote: () => ed().chain().focus().toggleBlockquote().run(),
+  codeBlock: () => ed().chain().focus().toggleCodeBlock().run(),
+  code: () => ed().chain().focus().toggleCode().run(),
   orderedList: () => ed().chain().focus().toggleOrderedList().run(),
   indent: () => ed().chain().focus().indent().run(),
   outdent: () => ed().chain().focus().outdent().run(),
@@ -765,6 +972,8 @@ const commands: Record<string, () => unknown> = {
   zoomIn: () => setZoom(app.zoom + 10),
   zoomOut: () => setZoom(app.zoom - 10),
   zoom100: () => setZoom(100),
+  printLayout: () => setView(false),
+  pageless: () => setView(true),
   pageWidth: () => setZoom(((workspace.clientWidth - 48) / paperW) * 100),
   rowAbove: () => ed().chain().focus().addRowBefore().run(),
   rowBelow: () => ed().chain().focus().addRowAfter().run(),
@@ -779,10 +988,11 @@ const commands: Record<string, () => unknown> = {
   keepRow: () => toggleKeepRow(),
 
   // Insert
-  header: () => chrome.editHeaderFooter('header', chrome.pageOfSelection()),
-  footer: () => chrome.editHeaderFooter('footer', chrome.pageOfSelection()),
-  pageNumber: () => insertPageNumber(false),
-  pageXofY: () => insertPageNumber(true),
+  // Headers and footers are on pages: Pageless view goes back to Print Layout first, as in Word.
+  header: () => inPrintLayout(() => chrome.editHeaderFooter('header', chrome.pageOfSelection())),
+  footer: () => inPrintLayout(() => chrome.editHeaderFooter('footer', chrome.pageOfSelection())),
+  pageNumber: () => inPrintLayout(() => insertPageNumber(false)),
+  pageXofY: () => inPrintLayout(() => insertPageNumber(true)),
   textBox: () =>
     editor
       .chain()
@@ -1470,6 +1680,8 @@ function updateUI() {
     $<HTMLButtonElement>('[data-cmd="splitCell"]').disabled = !ed().can().splitCell()
   }
 
+  // Buttons the steps above turn on stay off for a Markdown file.
+  if (app.format === 'md') $$<HTMLButtonElement>('[data-md-off]').forEach((b) => (b.disabled = true))
   updateStatus()
 }
 
@@ -1483,6 +1695,8 @@ function updateStatus() {
     /* view not ready */
   }
   $('#st-page').textContent = `Page ${page} of ${app.pages}`
+  $('#st-page').hidden = app.pageless
+  $$('[data-view]').forEach((b) => b.classList.toggle('on', (b.dataset.view === 'pageless') === app.pageless))
   clearTimeout(wordTimer)
   wordTimer = window.setTimeout(() => {
     const doc = editor.state.doc
@@ -1549,6 +1763,7 @@ window.addEventListener(
       '-': 'zoomOut',
       g: () => {},
       u: 'underline',
+      '`': 'code',
     }
     const action = map[k] ?? map[e.key]
     if (action !== undefined) return run(e, action)
@@ -1559,6 +1774,7 @@ window.addEventListener(
 function run(e: KeyboardEvent, action: string | (() => unknown)) {
   e.preventDefault()
   e.stopPropagation()
+  if (app.format === 'md' && typeof action === 'string' && MD_OFF.has(action)) return
   void (typeof action === 'string' ? commands[action]() : action())
 }
 
@@ -1587,8 +1803,8 @@ scheduleUI()
 
 void api.onCloseRequested(() => app.dirty, confirmDiscard)
 void api.onFileDrop(async (paths) => {
-  const docx = paths.find((p) => /\.docx$/i.test(p))
-  if (docx) return openDocument(docx)
+  const doc = paths.find((p) => /\.(docx|md|markdown)$/i.test(p))
+  if (doc) return openDocument(doc)
   for (const p of paths.filter((p) => /\.(png|jpe?g|gif|bmp|webp|svg)$/i.test(p))) {
     try {
       await insertImage(await api.readImagePath(p))
@@ -1602,4 +1818,4 @@ void api.launchFile().then((p) => {
 })
 
 // Exposed for automated UI tests.
-;(window as any).chaapa = { editor, app, loadDocument, applyPage, chrome, review, ed: () => ed(), renderMetafiles }
+;(window as any).chaapa = { editor, app, loadDocument, applyPage, chrome, review, ed: () => ed(), renderMetafiles, save: () => saveDocument(false), saveAs: () => saveDocument(true), setView, setMarkdownMode, followRenamedPictures, syncNoteCopies }

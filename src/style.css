@@ -454,3 +454,30 @@ button { font: inherit; color: inherit; }
 .ProseMirror .text-box-anchor.wrap > .text-box { margin-bottom: 0; }
 /* A note reference in a repeated header row shows its original's number, without counting. */
 .ProseMirror .repeat-head .note-ref::after { counter-increment: none; content: attr(data-n); }
+.statusbar button svg { width: 14px; height: 14px; vertical-align: -2px; }
+.statusbar button.on { background: var(--hover); color: var(--text, #222); }
+
+/* ------------------------------------------------------------ code, quotes, checklists, raw HTML */
+.ProseMirror code {
+  font-family: Consolas, 'Courier New', monospace; font-size: 0.9em;
+  background: #f0f0f0; border-radius: 3px; padding: 0 2px;
+}
+.ProseMirror pre {
+  font-family: Consolas, 'Courier New', monospace; font-size: 10pt; line-height: 1.35;
+  background: #f6f8fa; margin: 0 0 8pt; padding: 6pt 8pt; white-space: pre-wrap; border-radius: 3px;
+}
+.ProseMirror pre code { background: none; padding: 0; font-size: inherit; border-radius: 0; }
+.ProseMirror blockquote { margin: 0 0 8pt; padding: 0 0 0 10pt; border-left: 3px solid #d0d7de; color: #59636e; }
+.ProseMirror blockquote > :last-child { padding-bottom: 0; margin-bottom: 0; }
+.ProseMirror ul[data-type="taskList"] { list-style: none; padding-left: 0.25in; }
+.ProseMirror ul[data-type="taskList"] li { display: flex; align-items: flex-start; gap: 6px; }
+.ProseMirror ul[data-type="taskList"] li > label { flex: none; user-select: none; margin-top: 0.15em; }
+.ProseMirror ul[data-type="taskList"] li > label input { margin: 0; cursor: pointer; }
+.ProseMirror ul[data-type="taskList"] li > div { flex: 1; min-width: 0; }
+.ProseMirror ul[data-type="taskList"] li[data-checked="true"] > div > p { color: #6a737d; text-decoration: line-through; }
+.ProseMirror .html-block {
+  font-family: Consolas, 'Courier New', monospace; font-size: 9.5pt; white-space: pre-wrap;
+  color: #6a737d; border: 1px dashed #c8c8c8; padding: 4pt 6pt; margin: 0 0 8pt; border-radius: 3px;
+}
+.ProseMirror .html-block.ProseMirror-selectednode { outline: 2px solid #7ba1d8; }
+.ProseMirror .raw-html { font-family: Consolas, 'Courier New', monospace; font-size: 0.9em; color: #6a737d; }

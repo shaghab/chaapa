@@ -22,6 +22,8 @@ export interface ChromeContext {
   author: () => { name: string; initials: string }
   /** Places the floating pictures and text boxes of a drawn header or footer. */
   placeStatic?: (root: HTMLElement, page: number) => void
+  /** Pageless view: no headers or footers are drawn. */
+  pageless?: () => boolean
 }
 
 const px = (inches: number) => inches * 96
@@ -182,7 +184,7 @@ export function setupChrome(ctx: ChromeContext) {
       sheet.style.width = `${g.W}px`
       sheet.style.height = `${g.H}px`
       sheetEls.push(sheet)
-      for (const slot of ['header', 'footer'] as Slot[]) {
+      for (const slot of (ctx.pageless?.() ? [] : ['header', 'footer']) as Slot[]) {
         const key = `${slot}:${i}`
         let el: HTMLElement
         if (sub?.key === key) el = sub.host
