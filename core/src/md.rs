@@ -816,8 +816,12 @@ impl Writer {
                 let title = n["marks"].as_array().and_then(|ms| ms.iter().find(|m| m["type"] == "link")).and_then(|m| m["attrs"]["title"].as_str());
                 let plain: String = group.iter().filter_map(|g| g["text"].as_str()).collect();
                 let bare = group.iter().all(|g| g["type"] == "text" && g.get("marks").is_none());
-                if title.is_none() && bare && plain == href && (href.starts_with("http://") || href.starts_with("https://")) {
+                let auto = title.is_none() && bare && plain == href && (href.starts_with("http://") || href.starts_with("https://"));
+                if auto && bare_url_ends_here(href, out.chars().last(), nodes.get(j).copied()) {
+                    // Written bare only where it reads back with the same address.
                     out.push_str(&pipes(href.to_string(), in_table));
+                } else if auto && !href.contains([' ', '<', '>']) && !href.chars().any(char::is_control) {
+                    out.push_str(&pipes(format!("<{href}>"), in_table));
                 } else {
                     let dest = format!("({}{})", url(href), title.map(|t| format!(" \"{}\"", t.replace('"', "\\\""))).unwrap_or_default());
                     out.push_str(&format!("[{text}]{}", pipes(dest, in_table)));
@@ -952,6 +956,25 @@ fn collect_notes<'a>(v: &'a Value, out: &mut Vec<&'a Value>) {
     for c in arr(v) {
         collect_notes(c, out);
     }
+}
+
+/// Whether a web address written bare (a GFM autolink) is read back as exactly that address:
+/// it must start after a space, the line's start or `*_~(`, not end with what autolinks leave
+/// out (`?!.,:*_~` or `)`), and be followed by a space, the end, or closing punctuation and then
+/// one of those.
+fn bare_url_ends_here(href: &str, before: Option<char>, next: Option<&Value>) -> bool {
+    let starts = before.is_none_or(|c| c.is_whitespace() || "*_~(".contains(c));
+    let ends_clean = !href.ends_with(['?', '!', '.', ',', ':', '*', '_', '~', ')', ';', '\'', '"']);
+    let plain = href.chars().all(|c| c.is_ascii_graphic() && !"<>*_~`[]\\".contains(c));
+    let after: Vec<char> = match next {
+        None => Vec::new(),
+        Some(n) if n["type"] == "hardBreak" => vec!['\n'],
+        Some(n) if n["type"] == "text" && !has(n, "code") && link_of(n).is_none() => n["text"].as_str().unwrap_or("").chars().take(2).collect(),
+        Some(_) => return false,
+    };
+    let stop = |c: Option<&char>| c.is_none_or(|c| c.is_whitespace());
+    let follows = stop(after.first()) || (after.first().is_some_and(|c| ".,:;!?".contains(*c)) && stop(after.get(1)));
+    starts && ends_clean && plain && follows
 }
 
 /// Written in place of a delimiter character: emphasis as the tags <em> and <strong>.

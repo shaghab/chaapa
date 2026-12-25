@@ -494,6 +494,32 @@ fn a_new_note_does_not_take_the_number_of_a_kept_definition() {
 }
 
 #[test]
+fn web_addresses_read_back_as_the_same_link() {
+    let link = |u: &str| json!({"type": "text", "text": u, "marks": [{"type": "link", "attrs": {"href": u}}]});
+    let plain = |t: &str| json!({"type": "text", "text": t});
+    let p = |c: Vec<Value>| json!({"type": "paragraph", "content": c});
+    let doc = json!({"type": "doc", "content": [
+        p(vec![plain("See "), link("https://example.com"), plain("suffix")]),
+        p(vec![plain("Go "), link("https://example.com/x"), plain(".")]),
+        p(vec![plain("Go "), link("https://example.com/a."), plain(" b")]),
+        p(vec![plain("x"), link("https://e.com")]),
+        p(vec![link("https://e.com/q?a=1"), plain(".x")]),
+    ]});
+    let (md, back) = fresh(&doc);
+    assert_eq!(md, "See <https://example.com>suffix\n\nGo https://example.com/x.\n\nGo <https://example.com/a.> b\n\nx<https://e.com>\n\n<https://e.com/q?a=1>.x\n", "{md}");
+    for (k, href) in ["https://example.com", "https://example.com/x", "https://example.com/a.", "https://e.com", "https://e.com/q?a=1"].iter().enumerate() {
+        let links: Vec<&Value> = back["content"][k]["content"].as_array().unwrap().iter().filter(|n| link_of_test(n).is_some()).collect();
+        assert_eq!(links.len(), 1, "{md}");
+        assert_eq!(link_of_test(links[0]), Some(*href), "{md}");
+        assert_eq!(links[0]["text"], *href, "{md}");
+    }
+}
+
+fn link_of_test(n: &Value) -> Option<&str> {
+    n["marks"].as_array()?.iter().find(|m| m["type"] == "link")?["attrs"]["href"].as_str()
+}
+
+#[test]
 fn embedded_pictures_stay_in_the_text_when_asked() {
     let png = open("![Logo](pic.png)\n")["doc"]["content"][0]["content"][0]["attrs"]["src"].clone();
     let doc = json!({"type": "doc", "content": [{"type": "paragraph", "content": [{"type": "image", "attrs": {"src": png, "alt": "p"}}]}]});
