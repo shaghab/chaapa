@@ -368,7 +368,10 @@ async function saveDocument(saveAs: boolean): Promise<boolean> {
       // Turned into Markdown: show what the file now holds, unless it was edited while saving
       // (those edits are kept, unsaved, and go into the file on the next save).
       if (toMarkdown && !edited) loadDocument(saved.reread.doc)
-      else followRenamedPictures(saved.reread.renamed ?? {})
+      else {
+        followRenamedPictures(saved.reread.renamed ?? {})
+        syncNoteCopies(json, saved.reread.doc)
+      }
       if (toMarkdown) setView(true)
     }
     if (saved.format !== app.format) {
@@ -387,6 +390,41 @@ async function saveDocument(saveAs: boolean): Promise<boolean> {
   } finally {
     showBusy(false)
   }
+}
+
+/** A note referred to more than once has a copy at each reference; the file has one text for it,
+ *  that of the copy that was edited. After a save, the other copies take that text too (each copy
+ *  that hasn't changed since the save began: an edit made meanwhile is kept). */
+function syncNoteCopies(snapshot: any, saved: any) {
+  const notes = (doc: any) => {
+    const out: any[] = []
+    const walk = (v: any) => {
+      if (Array.isArray(v)) v.forEach(walk)
+      else if (v && typeof v === 'object') {
+        if (v.type === 'footnote') out.push(v)
+        else walk(v.content)
+      }
+    }
+    walk(doc?.content)
+    return out
+  }
+  const text = new Map<string, any>()
+  const count = new Map<string, number>()
+  for (const n of notes(saved)) if (n.attrs?.label && !text.has(n.attrs.label)) text.set(n.attrs.label, n.attrs.content)
+  const before = notes(snapshot)
+  for (const n of before) if (n.attrs?.label) count.set(n.attrs.label, (count.get(n.attrs.label) ?? 0) + 1)
+  const tr = editor.state.tr
+  let i = 0
+  editor.state.doc.descendants((n, pos) => {
+    if (n.type.name !== 'footnote') return
+    const was = before[i++]
+    const label = n.attrs.label
+    if (!label || (count.get(label) ?? 0) < 2 || !text.has(label) || was?.attrs?.label !== label) return false
+    const same = (a: any, b: any) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null)
+    if (same(n.attrs.content, was.attrs.content) && !same(n.attrs.content, text.get(label))) tr.setNodeMarkup(pos, undefined, { ...n.attrs, content: text.get(label) })
+    return false
+  })
+  if (tr.docChanged) editor.view.dispatch(tr.setMeta('addToHistory', false))
 }
 
 /** Saved into another folder, some pictures were saved under a new name: the document uses it
@@ -1780,4 +1818,4 @@ void api.launchFile().then((p) => {
 })
 
 // Exposed for automated UI tests.
-;(window as any).chaapa = { editor, app, loadDocument, applyPage, chrome, review, ed: () => ed(), renderMetafiles, save: () => saveDocument(false), saveAs: () => saveDocument(true), setView, setMarkdownMode, followRenamedPictures }
+;(window as any).chaapa = { editor, app, loadDocument, applyPage, chrome, review, ed: () => ed(), renderMetafiles, save: () => saveDocument(false), saveAs: () => saveDocument(true), setView, setMarkdownMode, followRenamedPictures, syncNoteCopies }

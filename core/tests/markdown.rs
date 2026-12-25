@@ -484,6 +484,16 @@ fn a_note_definition_nothing_refers_to_is_kept() {
 }
 
 #[test]
+fn a_new_note_does_not_take_the_number_of_a_kept_definition() {
+    let src = "Text.\n\n[^1]: Keep this draft.\n";
+    let mut r = open(src);
+    let p = r["doc"]["content"][0]["content"].as_array_mut().unwrap();
+    p.push(json!({"type": "footnote", "attrs": {"kind": "footnote", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "New."}]}]}}));
+    let out = save(&r);
+    assert_eq!(out, "Text.[^2]\n\n[^1]: Keep this draft.\n\n[^2]: New.\n", "{out}");
+}
+
+#[test]
 fn embedded_pictures_stay_in_the_text_when_asked() {
     let png = open("![Logo](pic.png)\n")["doc"]["content"][0]["content"][0]["attrs"]["src"].clone();
     let doc = json!({"type": "doc", "content": [{"type": "paragraph", "content": [{"type": "image", "attrs": {"src": png, "alt": "p"}}]}]});

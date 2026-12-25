@@ -539,9 +539,16 @@ struct Writer {
 
 impl Writer {
     fn new(style: &Style, doc: &Value) -> Writer {
+        Writer::keeping(style, doc, &HashSet::new())
+    }
+
+    /// A writer whose new notes also skip the labels in `taken` (definitions in the file that
+    /// the text doesn't refer to, which are kept).
+    fn keeping(style: &Style, doc: &Value, taken: &HashSet<String>) -> Writer {
         let mut notes = Vec::new();
         collect_notes(doc, &mut notes);
-        let used: HashSet<String> = notes.iter().filter_map(|n| n["attrs"]["label"].as_str().map(str::to_string)).collect();
+        let mut used: HashSet<String> = notes.iter().filter_map(|n| n["attrs"]["label"].as_str().map(str::to_string)).collect();
+        used.extend(taken.iter().cloned());
         let mut next = 1;
         let mut labels = HashMap::new();
         let mut given = HashSet::new();
@@ -1141,7 +1148,9 @@ pub fn write_md(doc: &Value, md: &Value, dir: Option<&Path>, embed: bool) -> Wri
     };
     let mut renamed = Vec::new();
     let doc = with_assets(doc, &mut assets, &mut renamed, if moved { dir } else { None }, embed);
-    let w = Writer::new(&style, &doc);
+    // A new note mustn't take the label of a definition already in the file.
+    let taken: HashSet<String> = md["blocks"].as_array().into_iter().flatten().filter(|b| b["kind"] == "note").filter_map(|b| b["label"].as_str().map(str::to_string)).collect();
+    let w = Writer::keeping(&style, &doc, &taken);
     let finish = |t: String| {
         let t = if crlf { t.replace("\r\n", "\n").replace('\n', "\r\n") } else { t };
         if bom {
