@@ -520,6 +520,30 @@ fn link_of_test(n: &Value) -> Option<&str> {
 }
 
 #[test]
+fn link_addresses_with_entities_and_backslashes_read_back_the_same() {
+    let link = |t: &str, u: &str| json!({"type": "text", "text": t, "marks": [{"type": "link", "attrs": {"href": u}}]});
+    let hrefs = ["https://example.com/?q=&copy;", "https://e.com/a&amp;b&#65;&#x41;", "https://e.com/a\\*b", "https://e.com/?a=1&b=2", "a b&copy;.html"];
+    let doc = json!({"type": "doc", "content": hrefs.iter().map(|h| json!({"type": "paragraph", "content": [link("label", h)]})).collect::<Vec<_>>()});
+    let (md, back) = fresh(&doc);
+    assert!(md.contains("?a=1&b=2"), "{md}");
+    for (k, h) in hrefs.iter().enumerate() {
+        assert_eq!(link_of_test(&back["content"][k]["content"][0]), Some(*h), "{md}");
+    }
+    // A link whose text is its address, too.
+    let hrefs = ["https://e.com/?q=&copy;", "https://e.com/?q=&copy;x", "https://e.com/a\\*b"];
+    let doc = json!({"type": "doc", "content": hrefs.iter().map(|h| json!({"type": "paragraph", "content": [link(h, h), {"type": "text", "text": " end"}]})).collect::<Vec<_>>()});
+    let (md, back) = fresh(&doc);
+    for (k, h) in hrefs.iter().enumerate() {
+        let n = &back["content"][k]["content"][0];
+        assert_eq!((link_of_test(n), n["text"].as_str()), (Some(*h), Some(*h)), "{md}");
+    }
+    // Pictures use the same addresses.
+    let doc = json!({"type": "doc", "content": [{"type": "paragraph", "content": [{"type": "image", "attrs": {"src": "pic&copy;.png", "alt": "p"}}]}]});
+    let (md, back) = fresh(&doc);
+    assert_eq!(back["content"][0]["content"][0]["attrs"]["src"], "pic&copy;.png", "{md}");
+}
+
+#[test]
 fn embedded_pictures_stay_in_the_text_when_asked() {
     let png = open("![Logo](pic.png)\n")["doc"]["content"][0]["content"][0]["attrs"]["src"].clone();
     let doc = json!({"type": "doc", "content": [{"type": "paragraph", "content": [{"type": "image", "attrs": {"src": png, "alt": "p"}}]}]});

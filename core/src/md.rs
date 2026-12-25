@@ -816,7 +816,10 @@ impl Writer {
                 let title = n["marks"].as_array().and_then(|ms| ms.iter().find(|m| m["type"] == "link")).and_then(|m| m["attrs"]["title"].as_str());
                 let plain: String = group.iter().filter_map(|g| g["text"].as_str()).collect();
                 let bare = group.iter().all(|g| g["type"] == "text" && g.get("marks").is_none());
-                let auto = title.is_none() && bare && plain == href && (href.starts_with("http://") || href.starts_with("https://"));
+                // Autolinks decode entities and take no escapes: an address with either is written as a link.
+                let hc: Vec<char> = href.chars().collect();
+                let literal = !href.contains('\\') && !(0..hc.len()).any(|k| hc[k] == '&' && entity_at(&hc[k..]));
+                let auto = title.is_none() && bare && literal && plain == href && (href.starts_with("http://") || href.starts_with("https://"));
                 if auto && bare_url_ends_here(href, out.chars().last(), nodes.get(j).copied()) {
                     // Written bare only where it reads back with the same address.
                     out.push_str(&pipes(href.to_string(), in_table));
@@ -1055,10 +1058,38 @@ fn pipes(s: String, in_table: bool) -> String {
 }
 
 fn url(u: &str) -> String {
-    if u.is_empty() || u.contains([' ', '(', ')', '<', '>']) {
-        format!("<{}>", u.replace('<', "%3C").replace('>', "%3E"))
+    // Read back, a destination's backslash escapes and entities are decoded: a backslash before
+    // punctuation is doubled and an `&` that starts an entity is written `&amp;`, so they stay as they are.
+    let c: Vec<char> = u.chars().collect();
+    let mut e = String::new();
+    for (i, &ch) in c.iter().enumerate() {
+        let next = c.get(i + 1).copied();
+        if ch == '\\' && next.is_some_and(|n| n.is_ascii_punctuation()) {
+            e.push_str("\\\\");
+        } else if ch == '&' && entity_at(&c[i..]) {
+            e.push_str("&amp;");
+        } else {
+            e.push(ch);
+        }
+    }
+    if e.is_empty() || e.contains([' ', '(', ')', '<', '>']) {
+        format!("<{}>", e.replace('<', "%3C").replace('>', "%3E"))
     } else {
-        u.to_string()
+        e
+    }
+}
+
+/// Whether text starting with `&` reads as an entity reference: `&name;`, `&#123;` or `&#x1F;`.
+fn entity_at(c: &[char]) -> bool {
+    let end = match c.iter().position(|&x| x == ';') {
+        Some(k) if k > 1 => k,
+        _ => return false,
+    };
+    let body = &c[1..end];
+    match body {
+        ['#', 'x' | 'X', rest @ ..] => !rest.is_empty() && rest.len() <= 6 && rest.iter().all(char::is_ascii_hexdigit),
+        ['#', rest @ ..] => !rest.is_empty() && rest.len() <= 7 && rest.iter().all(char::is_ascii_digit),
+        _ => body.len() <= 32 && body.iter().all(char::is_ascii_alphanumeric),
     }
 }
 
