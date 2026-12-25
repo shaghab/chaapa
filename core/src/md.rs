@@ -1144,10 +1144,7 @@ fn escape(t: &str, in_table: bool) -> String {
             // Inside a word, _ can't start or end emphasis.
             '_' => !(word(prev) && word(next)),
             '|' => in_table,
-            '&' => {
-                let rest: String = chars[i + 1..].iter().take(12).collect();
-                rest.split(';').next().is_some_and(|e| rest.contains(';') && !e.is_empty() && e.chars().all(|x| x.is_alphanumeric() || x == '#'))
-            }
+            '&' => entity_at(&chars[i..]),
             '!' => next == Some('['),
             _ => false,
         };

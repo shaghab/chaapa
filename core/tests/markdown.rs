@@ -563,6 +563,16 @@ fn picture_descriptions_and_titles_read_back_the_same() {
 }
 
 #[test]
+fn text_that_looks_like_an_entity_stays_text() {
+    let texts = ["&NotEqualTilde; and &CounterClockwiseContourIntegral;", "&copy; &#169; &#xA9; &#1234567; &#x10FFFF;", "AT&T & a&b; &; &#; &#x;"];
+    let doc = json!({"type": "doc", "content": texts.iter().map(|t| json!({"type": "paragraph", "content": [{"type": "text", "text": t}]})).collect::<Vec<_>>()});
+    let (md, back) = fresh(&doc);
+    for (k, t) in texts.iter().enumerate() {
+        assert_eq!(back["content"][k]["content"][0]["text"].as_str(), Some(*t), "{md}");
+    }
+}
+
+#[test]
 fn embedded_pictures_stay_in_the_text_when_asked() {
     let png = open("![Logo](pic.png)\n")["doc"]["content"][0]["content"][0]["attrs"]["src"].clone();
     let doc = json!({"type": "doc", "content": [{"type": "paragraph", "content": [{"type": "image", "attrs": {"src": png, "alt": "p"}}]}]});
