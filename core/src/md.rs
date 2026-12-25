@@ -818,15 +818,15 @@ impl Writer {
                 let bare = group.iter().all(|g| g["type"] == "text" && g.get("marks").is_none());
                 // Autolinks decode entities and take no escapes: an address with either is written as a link.
                 let hc: Vec<char> = href.chars().collect();
-                let literal = !href.contains('\\') && !(0..hc.len()).any(|k| hc[k] == '&' && entity_at(&hc[k..]));
-                let auto = title.is_none() && bare && literal && plain == href && (href.starts_with("http://") || href.starts_with("https://"));
+                let as_is = !href.contains('\\') && !(0..hc.len()).any(|k| hc[k] == '&' && entity_at(&hc[k..]));
+                let auto = title.is_none() && bare && as_is && plain == href && (href.starts_with("http://") || href.starts_with("https://"));
                 if auto && bare_url_ends_here(href, out.chars().last(), nodes.get(j).copied()) {
                     // Written bare only where it reads back with the same address.
                     out.push_str(&pipes(href.to_string(), in_table));
                 } else if auto && !href.contains([' ', '<', '>']) && !href.chars().any(char::is_control) {
                     out.push_str(&pipes(format!("<{href}>"), in_table));
                 } else {
-                    let dest = format!("({}{})", url(href), title.map(|t| format!(" \"{}\"", t.replace('"', "\\\""))).unwrap_or_default());
+                    let dest = format!("({}{})", url(href), title.map(|t| format!(" \"{}\"", literal(t, "\\\""))).unwrap_or_default());
                     out.push_str(&format!("[{text}]{}", pipes(dest, in_table)));
                 }
                 i = j;
@@ -868,8 +868,8 @@ impl Writer {
                     self.open_rest(&mut out, &mut open, &want);
                     let a = &n["attrs"];
                     let src = a["file"].as_str().filter(|s| !s.is_empty()).or(a["src"].as_str()).unwrap_or("");
-                    let alt = a["alt"].as_str().unwrap_or("").replace(['[', ']'], "");
-                    let title = a["title"].as_str().map(|t| format!(" \"{}\"", t.replace('"', "\\\""))).unwrap_or_default();
+                    let alt = literal(&a["alt"].as_str().unwrap_or("").replace(['\n', '\r'], " "), "\\[]*_`<>~!");
+                    let title = a["title"].as_str().map(|t| format!(" \"{}\"", literal(t, "\\\""))).unwrap_or_default();
                     out.push_str(&pipes(format!("![{alt}]({}{title})", url(src)), in_table));
                 }
                 "footnote" => {
@@ -1077,6 +1077,24 @@ fn url(u: &str) -> String {
     } else {
         e
     }
+}
+
+/// Text that reads back as itself in a picture's description or a title: the characters in
+/// `special` take a backslash, and an `&` that starts an entity is written `&amp;`.
+fn literal(t: &str, special: &str) -> String {
+    let c: Vec<char> = t.chars().collect();
+    let mut out = String::with_capacity(t.len());
+    for (i, &ch) in c.iter().enumerate() {
+        if ch == '&' && entity_at(&c[i..]) {
+            out.push_str("&amp;");
+        } else {
+            if special.contains(ch) {
+                out.push('\\');
+            }
+            out.push(ch);
+        }
+    }
+    out
 }
 
 /// Whether text starting with `&` reads as an entity reference: `&name;`, `&#123;` or `&#x1F;`.

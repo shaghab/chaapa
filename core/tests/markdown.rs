@@ -544,6 +544,25 @@ fn link_addresses_with_entities_and_backslashes_read_back_the_same() {
 }
 
 #[test]
+fn picture_descriptions_and_titles_read_back_the_same() {
+    let alts = ["Figure [1]", "a *b* _c_ `d`", "x\\y \\* <b> ~s~ ![n]", "&copy; & AT&T", "end\\", "]"];
+    let titles = ["say \"hi\"", "back\\slash \\\"", "&amp; and &"];
+    let mut content = Vec::new();
+    for (k, alt) in alts.iter().enumerate() {
+        let t = titles[k % titles.len()];
+        content.push(json!({"type": "paragraph", "content": [{"type": "image", "attrs": {"src": "pic.png", "alt": alt, "title": t}}, {"type": "text", "text": " and ", "marks": [{"type": "link", "attrs": {"href": "https://e.com", "title": t}}]}]}));
+    }
+    let (md, back) = fresh(&json!({"type": "doc", "content": content}));
+    for (k, alt) in alts.iter().enumerate() {
+        let t = titles[k % titles.len()];
+        let img = &back["content"][k]["content"][0]["attrs"];
+        assert_eq!((img["alt"].as_str(), img["title"].as_str()), (Some(*alt), Some(t)), "{md}");
+        let l = back["content"][k]["content"][1]["marks"].as_array().unwrap().iter().find(|m| m["type"] == "link").unwrap();
+        assert_eq!(l["attrs"]["title"].as_str(), Some(t), "{md}");
+    }
+}
+
+#[test]
 fn embedded_pictures_stay_in_the_text_when_asked() {
     let png = open("![Logo](pic.png)\n")["doc"]["content"][0]["content"][0]["attrs"]["src"].clone();
     let doc = json!({"type": "doc", "content": [{"type": "paragraph", "content": [{"type": "image", "attrs": {"src": png, "alt": "p"}}]}]});
