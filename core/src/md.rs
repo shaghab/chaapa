@@ -473,6 +473,10 @@ pub fn read_md(text: &str, base: Option<&Path>) -> Value {
 
     // Fingerprints, by the same writer that saves: a block that comes back the same is kept as written.
     let w = Writer::new(&r.style, &doc);
+    // Notes the text refers to; a definition nothing refers to is kept as it is.
+    let mut refs = Vec::new();
+    collect_notes(&doc, &mut refs);
+    let referred: HashSet<&str> = refs.iter().filter_map(|n| n["attrs"]["label"].as_str()).collect();
     let blocks: Vec<Value> = spans
         .iter()
         .map(|(s, e, kind, label, made)| {
@@ -481,7 +485,8 @@ pub fn read_md(text: &str, base: Option<&Path>) -> Value {
                 "note" => hash(&w.note_body(label.as_deref().and_then(|l| r.notes.get(l)).map(Vec::as_slice).unwrap_or(&[]))),
                 _ => String::new(),
             };
-            json!({"start": s, "end": e, "kind": kind, "label": label, "fp": fp, "n": made.len()})
+            let unreferred = *kind == "note" && !label.as_deref().is_some_and(|l| referred.contains(l));
+            json!({"start": s, "end": e, "kind": kind, "label": label, "fp": fp, "n": made.len(), "unreferred": unreferred})
         })
         .collect();
     let md = json!({
@@ -1121,8 +1126,9 @@ pub struct Written {
 type Piece<'a> = (Option<usize>, String, Option<&'a Value>);
 
 /// Writes the document as Markdown. `md` is what `read_md` gave when the file was opened (or null);
-/// `dir` is the folder the file is saved in, when known.
-pub fn write_md(doc: &Value, md: &Value, dir: Option<&Path>) -> Written {
+/// `dir` is the folder the file is saved in, when known. With `embed`, pictures with no file of
+/// their own stay in the text as `data:` addresses (for a file saved where no assets can go).
+pub fn write_md(doc: &Value, md: &Value, dir: Option<&Path>, embed: bool) -> Written {
     let src = md["source"].as_str().unwrap_or("");
     let style = Style::from_json(&md["style"]);
     let crlf = md["crlf"] == true;
@@ -1134,7 +1140,7 @@ pub fn write_md(doc: &Value, md: &Value, dir: Option<&Path>) -> Written {
         _ => false,
     };
     let mut renamed = Vec::new();
-    let doc = with_assets(doc, &mut assets, &mut renamed, if moved { dir } else { None });
+    let doc = with_assets(doc, &mut assets, &mut renamed, if moved { dir } else { None }, embed);
     let w = Writer::new(&style, &doc);
     let finish = |t: String| {
         let t = if crlf { t.replace("\r\n", "\n").replace('\n', "\r\n") } else { t };
@@ -1153,6 +1159,12 @@ pub fn write_md(doc: &Value, md: &Value, dir: Option<&Path>) -> Written {
         let e = b["end"].as_u64().unwrap_or(0) as usize;
         src.get(s..e).unwrap_or("")
     };
+
+    // A note definition that nothing referred to, and nothing refers to now: kept as written.
+    let mut refs = Vec::new();
+    collect_notes(&doc, &mut refs);
+    let now: HashSet<String> = refs.iter().map(|n| w.label(n)).collect();
+    let unreferred = |o: &Value| o["unreferred"] == true && !o["label"].as_str().is_some_and(|l| now.contains(l));
 
     // The document's blocks, each matched to an original block that says the same, in order.
     let mine: Vec<&Value> = flat(arr(&doc)).into_iter().collect();
@@ -1176,7 +1188,7 @@ pub fn write_md(doc: &Value, md: &Value, dir: Option<&Path>) -> Written {
             Some(k) => {
                 // Link definitions and notes that lay before it stay there.
                 for (j, o) in originals.iter().enumerate().take(k).skip(next) {
-                    if o["kind"] == "link" && !used[j] {
+                    if (o["kind"] == "link" || unreferred(o)) && !used[j] {
                         used[j] = true;
                         pieces.push((Some(j), slice(o).to_string(), None));
                     }
@@ -1192,14 +1204,13 @@ pub fn write_md(doc: &Value, md: &Value, dir: Option<&Path>) -> Written {
     // What comes after the blocks: link definitions not yet written and the notes, in the order
     // the file had them (keeping their text when unchanged); new notes go last.
     let mut tail: Vec<(usize, Piece)> = Vec::new();
+    let notes = refs;
     for (j, o) in originals.iter().enumerate() {
-        if o["kind"] == "link" && !used[j] {
+        if (o["kind"] == "link" || unreferred(o)) && !used[j] {
             used[j] = true;
             tail.push((j, (Some(j), slice(o).to_string(), None)));
         }
     }
-    let mut notes = Vec::new();
-    collect_notes(&doc, &mut notes);
     // A note referred to more than once is in the document once for each reference: if one of
     // them was edited, that one is what the note now says.
     let mut order: Vec<String> = Vec::new();
@@ -1341,9 +1352,9 @@ fn free_name(dir: &Path, name: &str, bytes: &[u8], assets: &[(String, Vec<u8>)])
 /// another folder (`moved_to`), pictures from files next to it are saved there too, under the
 /// same path (or a free name beside it, if another picture has it); a path that leaves the
 /// folder can't be, so the picture goes into `assets/` instead.
-fn with_assets(v: &Value, assets: &mut Vec<(String, Vec<u8>)>, renamed: &mut Vec<(String, String)>, moved_to: Option<&Path>) -> Value {
+fn with_assets(v: &Value, assets: &mut Vec<(String, Vec<u8>)>, renamed: &mut Vec<(String, String)>, moved_to: Option<&Path>, embed: bool) -> Value {
     let mut v = v.clone();
-    fn walk(v: &mut Value, assets: &mut Vec<(String, Vec<u8>)>, renamed: &mut Vec<(String, String)>, moved_to: Option<&Path>) {
+    fn walk(v: &mut Value, assets: &mut Vec<(String, Vec<u8>)>, renamed: &mut Vec<(String, String)>, moved_to: Option<&Path>, embed: bool) {
         let file = v["attrs"]["file"].as_str().unwrap_or("").to_string();
         let src = v["attrs"]["src"].as_str().unwrap_or("").to_string();
         if let Some(dir) = moved_to.filter(|_| v["type"] == "image" && !file.is_empty() && is_local(&file) && src.starts_with("data:")) {
@@ -1364,7 +1375,7 @@ fn with_assets(v: &Value, assets: &mut Vec<(String, Vec<u8>)>, renamed: &mut Vec
                 v["attrs"]["file"] = Value::Null;
             }
         }
-        if v["type"] == "image" && v["attrs"]["file"].as_str().is_none_or(str::is_empty) {
+        if !embed && v["type"] == "image" && v["attrs"]["file"].as_str().is_none_or(str::is_empty) {
             if let Some((mime, bytes)) = decode_data_url(&src) {
                 let ext = match mime.as_str() {
                     "image/jpeg" => "jpg",
@@ -1386,13 +1397,13 @@ fn with_assets(v: &Value, assets: &mut Vec<(String, Vec<u8>)>, renamed: &mut Vec
             renamed.push((file, now.to_string()));
         }
         if let Some(c) = v.get_mut("content").and_then(Value::as_array_mut) {
-            c.iter_mut().for_each(|c| walk(c, assets, renamed, moved_to));
+            c.iter_mut().for_each(|c| walk(c, assets, renamed, moved_to, embed));
         }
         if let Some(c) = v.get_mut("attrs").and_then(|a| a.get_mut("content")).and_then(Value::as_array_mut) {
-            c.iter_mut().for_each(|c| walk(c, assets, renamed, moved_to));
+            c.iter_mut().for_each(|c| walk(c, assets, renamed, moved_to, embed));
         }
     }
-    walk(&mut v, assets, renamed, moved_to);
+    walk(&mut v, assets, renamed, moved_to, embed);
     v
 }
 

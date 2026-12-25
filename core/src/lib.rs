@@ -78,9 +78,10 @@ pub use md::Written;
 
 /// Write Markdown from `{ "doc", "md" }` (`md` as `md_to_json` gave it, or none for a new file),
 /// to be saved in the folder `dir` (when known). Pictures with no file of their own, and those
-/// a file saved in another folder needs there, come back as `assets`, to save next to the file.
+/// a file saved in another folder needs there, come back as `assets`, to save next to the file
+/// (with `"embed": true` in the payload, pictures with no file stay in the text instead).
 pub fn json_to_md(payload: &Value, dir: Option<&std::path::Path>) -> Written {
-    md::write_md(payload.get("doc").unwrap_or(&Value::Null), payload.get("md").unwrap_or(&Value::Null), dir)
+    md::write_md(payload.get("doc").unwrap_or(&Value::Null), payload.get("md").unwrap_or(&Value::Null), dir, payload["embed"] == true)
 }
 
 /// What Markdown can't keep of a document, for a warning before saving as Markdown.

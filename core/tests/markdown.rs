@@ -470,6 +470,32 @@ fn emphasis_reads_back_whatever_is_around_it() {
 }
 
 #[test]
+fn a_note_definition_nothing_refers_to_is_kept() {
+    let src = "Text.\n\n[^draft]: Keep this note.\n\nMore[^a].\n\n[^a]: Used.\n";
+    let mut r = open(src);
+    r["doc"]["content"][0]["content"][0]["text"] = json!("Edited.");
+    assert_eq!(save(&r), src.replace("Text.", "Edited."));
+    // A note the text referred to goes when its reference is deleted.
+    let mut r = open(src);
+    let p = r["doc"]["content"][1]["content"].as_array_mut().unwrap();
+    p.retain(|n| n["type"] != "footnote");
+    let out = save(&r);
+    assert!(out.contains("[^draft]: Keep this note.") && !out.contains("Used."), "{out}");
+}
+
+#[test]
+fn embedded_pictures_stay_in_the_text_when_asked() {
+    let png = open("![Logo](pic.png)\n")["doc"]["content"][0]["content"][0]["attrs"]["src"].clone();
+    let doc = json!({"type": "doc", "content": [{"type": "paragraph", "content": [{"type": "image", "attrs": {"src": png, "alt": "p"}}]}]});
+    let w = chaapa_core::json_to_md(&json!({"doc": doc, "embed": true}), None);
+    assert!(w.assets.is_empty());
+    assert!(w.text.starts_with("![p](data:image/png;base64,"), "{}", w.text);
+    // Read back, it is the same picture.
+    let back = open(&w.text);
+    assert_eq!(back["doc"]["content"][0]["content"][0]["attrs"]["src"], png);
+}
+
+#[test]
 fn notes_keep_their_labels_and_new_ones_are_numbered() {
     let src = "A[^x] and B[^1].\n\n[^x]: Ex.\n[^1]: One.\n";
     let r = open(src);

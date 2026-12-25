@@ -46,6 +46,11 @@ fn main() {
         (Some("export"), Some(src), Some(out)) => read_input(src).map_err(|e| e.to_string()).and_then(|b| json_of(&b)).and_then(|v| {
             if is_md(out, &args) {
                 let dir = (out != "-").then(|| folder(Path::new(out)));
+                // Written to stdout, there is nowhere for pictures' files: they stay in the text.
+                let mut v = v;
+                if out == "-" {
+                    v["embed"] = serde_json::json!(true);
+                }
                 let w = chaapa_core::json_to_md(&v, dir.as_deref());
                 // Pictures with no file of their own go next to the Markdown file.
                 if let Some(dir) = &dir {
